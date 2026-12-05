@@ -1,0 +1,566 @@
+#!/usr/bin/env bash
+# ibx: disposable incus boxes for coding agents.
+#
+# Run on the host as your normal user. Each box is an incus container in which
+# you exist with the same name, uid, gid and home path, with passwordless sudo.
+# Directories listed in IBX_PERSIST live on the host in one shared state dir and
+# are mounted into every box, so "ibx nuke" can replace a box's OS without
+# losing agent logins, sessions or harness installs.
+#
+# incus owns all box state (devices, config). ibx keeps no records of its own:
+# nuke uses "incus rebuild", which replaces the rootfs and keeps devices.
+set -euo pipefail
+
+CONFIG_DIR="$HOME/.config/ibx"
+CONFIG_FILE="$CONFIG_DIR/config"
+SETUP_FILE="$CONFIG_DIR/setup.sh"
+STATE_DIR="$HOME/.local/share/ibx/state"
+# Where the shared host SSH agent appears inside a box. /etc/profile.d/ibx.sh
+# points SSH_AUTH_SOCK here.
+BOX_SSH_SOCK=/run/ibx-ssh-agent.sock
+SSH_DEVICE=ibx-ssh-agent
+SSH_OWNER_KEY=user.ibx.ssh-owner
+
+USER_NAME=$(id -un)
+USER_ID=$(id -u)
+GROUP_NAME=$(id -gn)
+GROUP_ID=$(id -g)
+
+die() { printf 'ibx: %s\n' "$*" >&2; exit 1; }
+info() { printf '==> %s\n' "$*" >&2; }
+
+usage() {
+	cat <<'EOF'
+ibx: disposable incus boxes for coding agents
+
+Usage:
+  ibx init                       Set up project, config and state dir (once)
+  ibx create NAME                Create a box
+  ibx nuke [-y] NAME             Fresh OS for NAME; state and mounts survive
+  ibx mount NAME PATH [--ro]     Share a host path at the same path inside
+  ibx unmount NAME PATH          Stop sharing a path
+  ibx open NAME [CMD...]         Run CMD (default IBX_CMD) as you in $PWD
+  ibx shell NAME                 Login shell as you
+  ibx ssh NAME                   Share your SSH agent until Ctrl-C
+  ibx list                       Boxes, IPs, mounts, SSH shares
+  ibx stop NAME                  Stop a box
+  ibx rm [-y] NAME               Delete a box (shared state is kept)
+
+Config: ~/.config/ibx/config and ~/.config/ibx/setup.sh
+State:  ~/.local/share/ibx/state
+EOF
+}
+
+# ---------------------------------------------------------------- config
+
+# The default config file is the only place defaults are defined.
+default_config() {
+	cat <<'EOF'
+# ibx config. Sourced by bash. Applies to all boxes.
+
+# incus project that holds the boxes.
+IBX_PROJECT=ibx
+
+# Image for create and nuke. Avoid the /cloud variants: cloud-init can create
+# a default user that collides with your uid.
+IBX_IMAGE=images:fedora/45
+
+# Directories (under your home) that survive nuke. They live in
+# ~/.local/share/ibx/state and are shared by all boxes. Directories only:
+# tools save files via temp file + rename, which breaks single-file mounts.
+# Applied on create and nuke.
+IBX_PERSIST=(
+	~/.claude                 # claude state; CLAUDE_CONFIG_DIR keeps .claude.json here
+	~/.local/share/claude     # claude binaries
+	~/.config/opencode
+	~/.local/share/opencode
+	~/.local/state/opencode
+	~/.opencode               # opencode binary
+	~/.pi/agent
+	~/.local/bin              # claude/pi launcher symlinks
+	~/.ssh
+	~/.config/git             # use this instead of ~/.gitconfig
+	~/.config/incus
+)
+
+# Default command for "ibx open".
+IBX_CMD=(opencode)
+
+# GPU passthrough: nvidia or none. nvidia needs nvidia-container-toolkit on
+# the host. Applied on create and nuke.
+IBX_GPU=nvidia
+EOF
+}
+
+default_setup() {
+	cat <<'EOF'
+#!/bin/bash
+# Runs as root inside a box after create and after nuke.
+# IBX_USER is the name of your user in the box.
+set -euo pipefail
+
+dnf install -y git-core nodejs npm socat man lazygit which procps-ng
+
+# incus client from upstream releases (Fedora's package lags the server).
+curl -fsSL -o /usr/local/bin/incus \
+	https://github.com/lxc/incus/releases/latest/download/bin.linux.incus.x86_64
+chmod 0755 /usr/local/bin/incus
+EOF
+}
+
+load_config() {
+	[[ -f $CONFIG_FILE ]] || die "no config at $CONFIG_FILE. Run: ibx init"
+	# shellcheck source=/dev/null
+	source "$CONFIG_FILE"
+	local p
+	for p in "${IBX_PERSIST[@]}"; do
+		[[ $p == "$HOME"/?* ]] || die "IBX_PERSIST entry must be under $HOME: $p"
+	done
+	case $IBX_GPU in nvidia | none) ;; *) die "IBX_GPU must be nvidia or none, got: $IBX_GPU" ;; esac
+	((${#IBX_CMD[@]})) || die "IBX_CMD is empty"
+}
+
+# ---------------------------------------------------------------- incus helpers
+
+inc() { incus --project "$IBX_PROJECT" "$@"; }
+
+box_exists() { inc info "$1" >/dev/null 2>&1; }
+
+require_box() {
+	[[ $1 =~ ^[a-zA-Z][a-zA-Z0-9-]*$ ]] || die "invalid box name: $1"
+	box_exists "$1" || die "no box named $1 in project $IBX_PROJECT"
+	clean_stale_ssh "$1"
+}
+
+box_status() { inc info "$1" | awk '/^Status:/ {print $2; exit}'; }
+
+# Device names are derived from the path so the same path always maps to the
+# same device: p-* for persisted dirs, m-* for user mounts.
+dev_name() { printf '%s-%s' "$1" "$(printf '%s' "$2" | sha256sum | cut -c1-12)"; }
+
+# Print "<device>\t<path>" for the box's devices whose name starts with "$2-".
+box_devices() {
+	inc config device show "$1" | awk -v pre="$2-" '
+		/^[^ ]/ { dev = $0; sub(/:$/, "", dev); next }
+		/^  path:/ && index(dev, pre) == 1 {
+			p = $0; sub(/^  path: /, "", p)
+			if (p ~ /^".*"$/ || p ~ /^'\''.*'\''$/) p = substr(p, 2, length(p) - 2)
+			print dev "\t" p
+		}'
+}
+
+has_device() { inc config device show "$1" | grep -q "^$2:$"; }
+
+# incus refuses to unset a key that is not set.
+unset_key() {
+	if [[ -n $(inc config get "$1" "$2") ]]; then inc config unset "$1" "$2"; fi
+}
+
+# Run a root bash script inside the box: run_in_box NAME SCRIPT [ARGS...]
+run_in_box() {
+	local name=$1 script=$2
+	shift 2
+	inc exec "$name" -- bash -c "$script" ibx "$@"
+}
+
+# Incus creates missing parent dirs of mount points as root. Under your home
+# that would leave e.g. ~/.config root-owned, so you could not create other
+# files there. Chown home and every non-mountpoint ancestor of a mount under it.
+# shellcheck disable=SC2016 # expands inside the box
+FIX_OWNERS_SCRIPT='
+set -euo pipefail
+uid=$1 gid=$2 home=$3
+mkdir -p "$home"
+mountpoint -q "$home" || chown "$uid:$gid" "$home"
+findmnt -rn -o TARGET | while read -r t; do
+	t=$(printf "%b" "$t")
+	case $t in "$home"/*) ;; *) continue ;; esac
+	d=$(dirname "$t")
+	while [ "$d" != "$home" ]; do
+		mountpoint -q "$d" || chown "$uid:$gid" "$d"
+		d=$(dirname "$d")
+	done
+done
+'
+
+fix_owners() { run_in_box "$1" "$FIX_OWNERS_SCRIPT" "$USER_ID" "$GROUP_ID" "$HOME"; }
+
+# Creates your user, sudo access and the login environment. Runs on create
+# and after every nuke, since nuke wipes the rootfs.
+# shellcheck disable=SC2016 # expands inside the box
+PROVISION_SCRIPT='
+set -euo pipefail
+user=$1 uid=$2 group=$3 gid=$4 home=$5 sock=$6
+if ! getent group "$gid" >/dev/null; then groupadd -g "$gid" "$group"; fi
+if ! getent passwd "$user" >/dev/null; then
+	if other=$(getent passwd "$uid"); then
+		echo "uid $uid is already used by ${other%%:*} in the image" >&2
+		exit 1
+	fi
+	useradd -u "$uid" -g "$gid" -d "$home" -M -s /bin/bash "$user"
+fi
+for g in video render; do
+	if getent group "$g" >/dev/null; then usermod -aG "$g" "$user"; fi
+done
+printf "%s ALL=(ALL) NOPASSWD: ALL\n" "$user" >/etc/sudoers.d/ibx
+chmod 0440 /etc/sudoers.d/ibx
+cat >/etc/profile.d/ibx.sh <<EOF
+# Written by ibx on every provision.
+case ":\$PATH:" in
+*":\$HOME/.local/bin:"*) ;;
+*) PATH="\$HOME/.local/bin:\$HOME/.opencode/bin:\$PATH" ;;
+esac
+export CLAUDE_CONFIG_DIR="\$HOME/.claude"
+export SSH_AUTH_SOCK=$sock
+EOF
+'
+
+wait_for_network() {
+	local _
+	for _ in $(seq 60); do
+		if inc exec "$1" -- getent hosts images.linuxcontainers.org >/dev/null 2>&1; then
+			return 0
+		fi
+		sleep 1
+	done
+	die "$1 has no network after 60s"
+}
+
+provision() {
+	local name=$1
+	info "Waiting for network in $name"
+	wait_for_network "$name"
+	info "Creating user $USER_NAME in $name"
+	run_in_box "$name" "$PROVISION_SCRIPT" \
+		"$USER_NAME" "$USER_ID" "$GROUP_NAME" "$GROUP_ID" "$HOME" "$BOX_SSH_SOCK"
+	fix_owners "$name"
+	[[ -f $SETUP_FILE ]] || die "missing $SETUP_FILE. Run: ibx init"
+	info "Running $SETUP_FILE in $name"
+	inc file push "$SETUP_FILE" "$name/root/ibx-setup.sh" --mode 0755
+	inc exec "$name" --env IBX_USER="$USER_NAME" -- /root/ibx-setup.sh
+}
+
+# Starts the box if needed. Mount points under home get created at start, so
+# owners are fixed after every start.
+ensure_running() {
+	[[ $(box_status "$1") == RUNNING ]] && return 0
+	info "Starting $1"
+	inc start "$1"
+	fix_owners "$1"
+}
+
+gpu_host_ready() { [[ $IBX_GPU != nvidia ]] || command -v nvidia-container-cli >/dev/null; }
+
+gpu_host_help() {
+	printf '%s\n' "IBX_GPU=nvidia but nvidia-container-toolkit is not installed on this host.
+Install it:
+  curl -fsSL https://nvidia.github.io/libnvidia-container/stable/rpm/nvidia-container-toolkit.repo \\
+    | sudo tee /etc/yum.repos.d/nvidia-container-toolkit.repo
+  sudo dnf install -y nvidia-container-toolkit
+Or set IBX_GPU=none in $CONFIG_FILE"
+}
+
+check_gpu_host() { gpu_host_ready || die "$(gpu_host_help)"; }
+
+# Set while create/nuke runs; tells the user how to recover if setup fails
+# halfway, since the box then exists but is not fully provisioned.
+SETUP_BOX=
+setup_failed_hint() {
+	[[ -n $SETUP_BOX ]] || return 0
+	printf 'ibx: setup of %s failed. Fix the cause, then run: ibx nuke %s\n' "$SETUP_BOX" "$SETUP_BOX" >&2
+}
+
+# Brings a stopped box's persisted dirs and GPU in line with the config.
+# User mounts (m-*) are left alone.
+apply_config() {
+	local name=$1 dev path p
+	while IFS=$'\t' read -r dev path; do
+		inc config device remove "$name" "$dev" >/dev/null
+	done < <(box_devices "$name" p)
+	for p in "${IBX_PERSIST[@]}"; do
+		mkdir -p "$STATE_DIR/${p#"$HOME"/}"
+		inc config device add "$name" "$(dev_name p "$p")" disk \
+			source="$STATE_DIR/${p#"$HOME"/}" path="$p" shift=true >/dev/null
+	done
+	inc config set "$name" security.nesting=true
+	if [[ $IBX_GPU == nvidia ]]; then
+		has_device "$name" gpu || inc config device add "$name" gpu gpu vendorid=10de >/dev/null
+		inc config set "$name" nvidia.runtime=true nvidia.driver.capabilities=all
+	else
+		if has_device "$name" gpu; then inc config device remove "$name" gpu >/dev/null; fi
+		unset_key "$name" nvidia.runtime
+		unset_key "$name" nvidia.driver.capabilities
+	fi
+}
+
+confirm() {
+	local yes=$1 prompt=$2 answer
+	[[ $yes == 1 ]] && return 0
+	[[ -t 0 ]] || die "not a terminal; pass -y to confirm"
+	read -rp "$prompt [y/N] " answer
+	[[ $answer == [yY] ]] || die "aborted"
+}
+
+# ---------------------------------------------------------------- ssh sharing
+
+# Identifies the ibx process that owns an SSH share: pid plus process start
+# time, so a reused pid is not mistaken for the original owner.
+proc_token() {
+	local stat
+	stat=$(cat "/proc/$1/stat" 2>/dev/null) || return 1
+	stat=${stat##*) }
+	printf '%s:%s' "$1" "$(awk '{print $20}' <<<"$stat")"
+}
+
+owner_alive() {
+	local token=$1 now
+	now=$(proc_token "${token%%:*}") || return 1
+	[[ $now == "$token" ]]
+}
+
+# A share whose ibx process died without cleaning up (kill -9, crash) is
+# removed by the next ibx command that touches the box.
+clean_stale_ssh() {
+	local name=$1 owner
+	has_device "$name" "$SSH_DEVICE" || return 0
+	owner=$(inc config get "$name" "$SSH_OWNER_KEY")
+	if [[ -n $owner ]] && owner_alive "$owner"; then return 0; fi
+	info "Removing leftover SSH share from $name"
+	inc config device remove "$name" "$SSH_DEVICE" >/dev/null
+	unset_key "$name" "$SSH_OWNER_KEY"
+}
+
+# ---------------------------------------------------------------- commands
+
+cmd_init() {
+	command -v incus >/dev/null || die "incus is not installed"
+	incus info >/dev/null || die "cannot reach incus (are you in the incus-admin group?)"
+	mkdir -p "$CONFIG_DIR"
+	if [[ -f $CONFIG_FILE ]]; then
+		info "Keeping existing $CONFIG_FILE"
+	else
+		default_config >"$CONFIG_FILE"
+		info "Wrote $CONFIG_FILE"
+	fi
+	if [[ -f $SETUP_FILE ]]; then
+		info "Keeping existing $SETUP_FILE"
+	else
+		default_setup >"$SETUP_FILE"
+		chmod 0755 "$SETUP_FILE"
+		info "Wrote $SETUP_FILE"
+	fi
+	load_config
+	if incus project show "$IBX_PROJECT" >/dev/null 2>&1; then
+		info "Using existing incus project $IBX_PROJECT"
+	else
+		# Share images and profiles with the default project so boxes get its
+		# root disk and network from the default profile.
+		incus project create "$IBX_PROJECT" -c features.images=false -c features.profiles=false
+		info "Created incus project $IBX_PROJECT"
+	fi
+	mkdir -p "$STATE_DIR"
+	chmod 0700 "$STATE_DIR"
+	info "State dir: $STATE_DIR"
+	gpu_host_ready || printf 'ibx: warning: %s\n' "$(gpu_host_help)" >&2
+}
+
+cmd_create() {
+	(($# == 1)) || die "usage: ibx create NAME"
+	local name=$1
+	[[ $name =~ ^[a-zA-Z][a-zA-Z0-9-]*$ ]] || die "invalid box name: $name"
+	box_exists "$name" && die "box $name already exists"
+	check_gpu_host
+	info "Creating $name from $IBX_IMAGE"
+	inc init "$IBX_IMAGE" "$name"
+	SETUP_BOX=$name
+	trap setup_failed_hint EXIT
+	apply_config "$name"
+	inc start "$name"
+	provision "$name"
+	SETUP_BOX=
+	info "Box $name is ready. Next: ibx mount $name <path>, then ibx open $name"
+}
+
+cmd_nuke() {
+	local yes=0
+	[[ ${1:-} == -y ]] && { yes=1; shift; }
+	(($# == 1)) || die "usage: ibx nuke [-y] NAME"
+	local name=$1
+	require_box "$name"
+	check_gpu_host
+	confirm "$yes" "Wipe the OS of $name? Persisted dirs and mounts are kept."
+	if [[ $(box_status "$name") == RUNNING ]]; then inc stop "$name"; fi
+	info "Rebuilding $name from $IBX_IMAGE"
+	inc rebuild "$IBX_IMAGE" "$name"
+	SETUP_BOX=$name
+	trap setup_failed_hint EXIT
+	apply_config "$name"
+	inc start "$name"
+	provision "$name"
+	SETUP_BOX=
+	info "Box $name is fresh"
+}
+
+cmd_mount() {
+	local ro=0 args=()
+	while (($#)); do
+		case $1 in
+		--ro) ro=1 ;;
+		*) args+=("$1") ;;
+		esac
+		shift
+	done
+	((${#args[@]} == 2)) || die "usage: ibx mount NAME PATH [--ro]"
+	local name=${args[0]} path dev
+	path=$(realpath -e -- "${args[1]}") || die "no such path: ${args[1]}"
+	require_box "$name"
+	# Mounting home (or above) would hide the box's home and persisted dirs.
+	[[ $HOME == "$path" || $HOME == "$path"/* ]] && die "cannot mount $path: it contains your home dir"
+	dev=$(dev_name m "$path")
+	has_device "$name" "$dev" && die "$path is already mounted in $name"
+	local opts=(source="$path" path="$path" shift=true)
+	((ro)) && opts+=(readonly=true)
+	inc config device add "$name" "$dev" disk "${opts[@]}" >/dev/null
+	if [[ $(box_status "$name") == RUNNING ]]; then fix_owners "$name"; fi
+	info "Mounted $path in $name$( ((ro)) && echo ' (read-only)')"
+}
+
+cmd_unmount() {
+	(($# == 2)) || die "usage: ibx unmount NAME PATH"
+	local name=$1 path dev
+	path=$(realpath -m -- "$2")
+	require_box "$name"
+	dev=$(dev_name m "$path")
+	has_device "$name" "$dev" || die "$path is not mounted in $name"
+	inc config device remove "$name" "$dev" >/dev/null
+	info "Unmounted $path from $name"
+}
+
+# Prints $PWD if it is inside one of the box's mounts.
+mounted_workdir() {
+	local pwd dev path
+	pwd=$(pwd -P)
+	while IFS=$'\t' read -r dev path; do
+		if [[ $pwd == "$path" || $pwd == "$path"/* ]]; then
+			printf '%s' "$pwd"
+			return 0
+		fi
+	done < <(box_devices "$1" m)
+	return 1
+}
+
+# Runs a command as you, in a login environment, in DIR.
+run_as_user() {
+	local name=$1 dir=$2 cmd
+	shift 2
+	cmd=$(printf '%q ' "$@")
+	local env=(--env "TERM=${TERM:-xterm-256color}")
+	[[ -n ${COLORTERM:-} ]] && env+=(--env "COLORTERM=$COLORTERM")
+	exec incus --project "$IBX_PROJECT" exec "$name" "${env[@]}" -- \
+		su -l -w TERM,COLORTERM "$USER_NAME" -c "cd $(printf '%q' "$dir") && exec $cmd"
+}
+
+cmd_open() {
+	(($# >= 1)) || die "usage: ibx open NAME [CMD...]"
+	local name=$1 dir
+	shift
+	require_box "$name"
+	dir=$(mounted_workdir "$name") || die "$(pwd -P) is not mounted in $name. Run: ibx mount $name $(pwd -P)"
+	ensure_running "$name"
+	if (($#)); then
+		run_as_user "$name" "$dir" "$@"
+	else
+		run_as_user "$name" "$dir" "${IBX_CMD[@]}"
+	fi
+}
+
+cmd_shell() {
+	(($# == 1)) || die "usage: ibx shell NAME"
+	local name=$1 dir
+	require_box "$name"
+	dir=$(mounted_workdir "$name") || dir=$HOME
+	ensure_running "$name"
+	run_as_user "$name" "$dir" bash -l
+}
+
+cmd_ssh() {
+	(($# == 1)) || die "usage: ibx ssh NAME"
+	local name=$1
+	[[ -n ${SSH_AUTH_SOCK:-} && -S $SSH_AUTH_SOCK ]] || die "no SSH agent on this host (SSH_AUTH_SOCK is not a socket)"
+	require_box "$name"
+	has_device "$name" "$SSH_DEVICE" && die "SSH is already shared with $name by another ibx ssh"
+	ensure_running "$name"
+	inc config set "$name" "$SSH_OWNER_KEY=$(proc_token $$)"
+	SHARED_BOX=$name
+	trap revoke_ssh EXIT
+	trap 'exit 130' INT TERM HUP
+	inc config device add "$name" "$SSH_DEVICE" proxy bind=instance \
+		connect="unix:$SSH_AUTH_SOCK" listen="unix:$BOX_SSH_SOCK" \
+		uid="$USER_ID" gid="$GROUP_ID" mode=0600 >/dev/null
+	info "SSH agent shared with $name. Press Ctrl-C to stop."
+	while :; do
+		sleep 3600 &
+		SLEEP_PID=$!
+		wait "$SLEEP_PID" || true
+	done
+}
+
+SHARED_BOX=
+SLEEP_PID=
+revoke_ssh() {
+	trap - EXIT INT TERM HUP
+	[[ -n $SLEEP_PID ]] && kill "$SLEEP_PID" 2>/dev/null
+	[[ -n $SHARED_BOX ]] || return 0
+	if has_device "$SHARED_BOX" "$SSH_DEVICE"; then
+		inc config device remove "$SHARED_BOX" "$SSH_DEVICE" >/dev/null || true
+	fi
+	unset_key "$SHARED_BOX" "$SSH_OWNER_KEY" || true
+	info "SSH sharing with $SHARED_BOX stopped"
+}
+
+cmd_list() {
+	local name state ip dev path ssh
+	printf '%-16s %-8s %-16s %s\n' NAME STATE IPV4 SSH
+	while IFS=, read -r name state ip; do
+		clean_stale_ssh "$name"
+		ssh=off
+		has_device "$name" "$SSH_DEVICE" && ssh=on
+		printf '%-16s %-8s %-16s %s\n' "$name" "$state" "${ip%% *}" "$ssh"
+		while IFS=$'\t' read -r dev path; do
+			printf '  mount %s\n' "$path"
+		done < <(box_devices "$name" m)
+	done < <(inc list -f csv -c ns4)
+}
+
+cmd_stop() {
+	(($# == 1)) || die "usage: ibx stop NAME"
+	require_box "$1"
+	inc stop "$1"
+}
+
+cmd_rm() {
+	local yes=0
+	[[ ${1:-} == -y ]] && { yes=1; shift; }
+	(($# == 1)) || die "usage: ibx rm [-y] NAME"
+	require_box "$1"
+	confirm "$yes" "Delete box $1? Shared state in $STATE_DIR is kept."
+	inc delete --force "$1"
+	info "Deleted $1"
+}
+
+main() {
+	[[ $USER_ID != 0 ]] || die "run ibx as your normal user, not root"
+	local cmd=${1:-help}
+	(($#)) && shift
+	case $cmd in
+	help | -h | --help) usage; return 0 ;;
+	init) cmd_init "$@"; return ;;
+	esac
+	load_config
+	case $cmd in
+	create | nuke | mount | unmount | open | shell | ssh | list | stop | rm) "cmd_$cmd" "$@" ;;
+	*) die "unknown command: $cmd (see ibx help)" ;;
+	esac
+}
+
+main "$@"

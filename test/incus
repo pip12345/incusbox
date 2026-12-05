@@ -1,0 +1,17 @@
+#!/bin/bash
+# Test-only incus wrapper for running ibx inside a container that talks to the
+# host's incus. Disk sources and proxy sockets are resolved on the incus host,
+# so paths inside this container are rewritten to where they live on the host:
+# IBX_TEST_HOST_PREFIX + path. This only works for paths on the container's
+# rootfs (not tmpfs mounts such as /tmp).
+set -euo pipefail
+prefix=${IBX_TEST_HOST_PREFIX:?set IBX_TEST_HOST_PREFIX to this container rootfs path on the host}
+args=()
+for a in "$@"; do
+	case $a in
+	source=/*) a="source=$prefix${a#source=}" ;;
+	connect=unix:/*) a="connect=unix:$prefix${a#connect=unix:}" ;;
+	esac
+	args+=("$a")
+done
+exec /usr/local/bin/incus "${args[@]}"
