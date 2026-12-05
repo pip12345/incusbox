@@ -41,3 +41,7 @@ Persist list defaults: ~/.claude ~/.config/opencode ~/.local/share/opencode ~/.l
 **2026-12-05T22:12:50Z**
 
 Implemented. Verified by test/smoke.sh: config/setup.sh written once and never overwritten, state dir 0700, existing project reused, GPU toolkit warning. NOT verified: creating a new project (features.images=false, features.profiles=false) because the dev cert is restricted to project clanker. First real check: ibx init on the host.
+
+**2026-12-05T23:51:58Z**
+
+Changed: ~/.local/bin is no longer persisted (collects junk from pip/npm/agents). Default setup.sh installs opencode/pi/claude as the user if missing, else just recreates the ~/.local/bin launchers from the persisted installs. setup.sh runs with incus exec -T so installers that prompt via /dev/tty skip their questions. Verified by smoke test: all three run after create and after nuke, nuke does not reinstall (version counts unchanged). 35/35 pass.

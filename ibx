@@ -71,13 +71,12 @@ IBX_IMAGE=images:fedora/45
 # Applied on create and nuke.
 IBX_PERSIST=(
 	~/.claude                 # claude state; CLAUDE_CONFIG_DIR keeps .claude.json here
-	~/.local/share/claude     # claude binaries
+	~/.local/share/claude     # claude binaries (setup.sh relinks ~/.local/bin/claude)
 	~/.config/opencode
 	~/.local/share/opencode
 	~/.local/state/opencode
 	~/.opencode               # opencode binary
-	~/.pi/agent
-	~/.local/bin              # claude/pi launcher symlinks
+	~/.pi/agent               # pi state and binary (setup.sh relinks ~/.local/bin/pi)
 	~/.ssh
 	~/.config/git             # use this instead of ~/.gitconfig
 	~/.config/incus
@@ -105,6 +104,28 @@ dnf install -y git-core nodejs npm socat man lazygit which procps-ng
 curl -fsSL -o /usr/local/bin/incus \
 	https://github.com/lxc/incus/releases/latest/download/bin.linux.incus.x86_64
 chmod 0755 /usr/local/bin/incus
+
+# Coding agents. Their installs live in persisted dirs, so they are downloaded
+# on the first create only. After a nuke only the launchers in ~/.local/bin
+# (not persisted, it collects junk) are recreated.
+as_user() { su -l "$IBX_USER" -c "$1"; }
+as_user 'mkdir -p ~/.local/bin'
+
+as_user 'test -x ~/.opencode/bin/opencode ||
+	curl -fsSL https://opencode.ai/install | bash -s -- --no-modify-path'
+
+as_user 'if test -x ~/.pi/agent/bin/pi; then
+	ln -sf ~/.pi/agent/bin/pi ~/.local/bin/pi
+else
+	curl -fsSL https://pi.dev/install.sh | sh
+fi'
+
+as_user 'v=$(ls ~/.local/share/claude/versions 2>/dev/null | sort -V | tail -n 1)
+if test -n "$v"; then
+	ln -sf ~/.local/share/claude/versions/"$v" ~/.local/bin/claude
+else
+	curl -fsSL https://claude.ai/install.sh | bash
+fi'
 EOF
 }
 
@@ -237,7 +258,9 @@ provision() {
 	[[ -f $SETUP_FILE ]] || die "missing $SETUP_FILE. Run: ibx init"
 	info "Running $SETUP_FILE in $name"
 	inc file push "$SETUP_FILE" "$name/root/ibx-setup.sh" --mode 0755
-	inc exec "$name" --env IBX_USER="$USER_NAME" -- /root/ibx-setup.sh
+	# -T: no terminal, so installers that prompt via /dev/tty skip their
+	# questions instead of waiting for an answer.
+	inc exec "$name" -T --env IBX_USER="$USER_NAME" -- /root/ibx-setup.sh
 }
 
 # Starts the box if needed. Mount points under home get created at start, so

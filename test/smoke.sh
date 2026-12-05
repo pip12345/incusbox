@@ -79,6 +79,14 @@ check "setup.sh installed git" grep -q '^git version' <<<"$out"
 check "file made in box is owned by user on host" test "$(stat -c %u "$home/code/foo/made-in-box")" = "$uid"
 check "persisted file landed in state dir" test "$(cat "$home/.local/share/ibx/state/.claude/marker")" = state1
 
+echo "== agents installed"
+agents_cmd="cd ~/code/foo && ibx open $box bash -c 'opencode --version && echo OPENCODE_OK; pi --version && echo PI_OK; claude --version && echo CLAUDE_OK; ls ~/.local/share/claude/versions | wc -l; ls ~/.pi/agent/install/releases | wc -l'"
+out=$(as_user "$agents_cmd" 2>&1)
+echo "$out"
+for a in OPENCODE PI CLAUDE; do check "$a runs after create" grep -qx "${a}_OK" <<<"$out"; done
+installs_before=$(tail -n 2 <<<"$out")
+check "launchers dir is not persisted" test ! -e "$home/.local/share/ibx/state/.local/bin"
+
 echo "== open outside mounts"
 if out=$(as_user "cd ~/elsewhere && ibx open $box true" 2>&1); then bad "open outside mounts refused"; else ok "open outside mounts refused"; fi
 check "refusal hints ibx mount" grep -q "ibx mount $box" <<<"$out"
@@ -108,6 +116,10 @@ echo "$out"
 check "persisted state survives nuke" grep -qx state1 <<<"$out"
 check "mount survives nuke" grep -qx made-in-box <<<"$out"
 check "user recreated after nuke" grep -qx "$user" <<<"$out"
+out=$(as_user "$agents_cmd" 2>&1)
+echo "$out"
+for a in OPENCODE PI CLAUDE; do check "$a runs after nuke" grep -qx "${a}_OK" <<<"$out"; done
+check "nuke relinked agents without reinstalling" test "$(tail -n 2 <<<"$out")" = "$installs_before"
 
 echo "== unmount"
 as_user "ibx unmount $box ~/code/foo"
