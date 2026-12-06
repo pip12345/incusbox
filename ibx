@@ -114,7 +114,7 @@ as_user() { su -l "$IBX_USER" -c "$1"; }
 as_user 'mkdir -p ~/.local/bin'
 
 as_user 'test -x ~/.opencode/bin/opencode ||
-	curl -fsSL https://opencode.ai/install | bash -s -- --no-modify-path'
+	curl -fsSL https://opencode.ai/v2/install | bash -s -- --no-modify-path'
 
 as_user 'if test -x ~/.pi/agent/bin/pi; then
 	ln -sf ~/.pi/agent/bin/pi ~/.local/bin/pi
