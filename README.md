@@ -40,6 +40,8 @@ ibx nuke                            # fresh OS, keeps state, mounts and forwards
 
 Run `ibx help` for all commands.
 
+Agents in boxes share one incus client certificate. To let them manage containers without access to host paths or ibx boxes, see [docs/lab.md](docs/lab.md).
+
 ## Testing
 
 `test/smoke.sh` runs an end-to-end test against real incus from inside a container whose incus client is trusted by the host. See the comments in `test/smoke.sh` and `test/incus`.
