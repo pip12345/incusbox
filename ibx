@@ -299,9 +299,22 @@ provision() {
 ensure_running() {
 	[[ $(box_status "$1") == RUNNING ]] && return 0
 	check_mounts_exist "$1"
+	ensure_state_dirs "$1"
 	info "Starting $1"
 	inc start "$1"
 	fix_owners "$1"
+}
+
+# Host dir that holds the persisted dir P (a path under $HOME).
+state_source() { printf '%s/%s' "$STATE_DIR" "${1#"$HOME"/}"; }
+
+# incus will not start a box while a mount source is missing. A persisted dir
+# that was deleted on the host comes back empty, as on create.
+ensure_state_dirs() {
+	local path
+	while IFS=$'\t' read -r _ path _; do
+		mkdir -p "$(state_source "$path")"
+	done < <(box_devices "$1" p)
 }
 
 # Prints the box's user mounts whose host dir is gone (moved or deleted), one
@@ -355,9 +368,9 @@ apply_config() {
 		inc config device remove "$name" "$dev" >/dev/null
 	done < <(box_devices "$name" p)
 	for p in "${IBX_PERSIST[@]}"; do
-		mkdir -p "$STATE_DIR/${p#"$HOME"/}"
+		mkdir -p "$(state_source "$p")"
 		inc config device add "$name" "$(dev_name p "$p")" disk \
-			source="$STATE_DIR/${p#"$HOME"/}" path="$p" shift=true >/dev/null
+			source="$(state_source "$p")" path="$p" shift=true >/dev/null
 	done
 	inc config set "$name" security.nesting=true
 	if [[ $IBX_GPU == nvidia ]]; then
@@ -607,13 +620,10 @@ unmount_path() {
 	has_device "$name" "$dev" || die "$path is not mounted in $name"
 	inc config device remove "$name" "$dev" >/dev/null
 	# incus leaves the empty mountpoint behind, root-owned with mode 000, so
-	# the path shows up as "permission denied" in the box. rmdir only removes
-	# it if it is empty, so it can never delete real files. </dev/null keeps
-	# incus exec from using a terminal, which would send rmdir's stderr to
-	# stdout and past the 2>/dev/null.
-	if [[ $(box_status "$name") == RUNNING ]]; then
-		inc exec "$name" -- rmdir -- "$path" </dev/null 2>/dev/null || true
-	fi
+	# the path shows up as "permission denied" in the box. incus file delete
+	# also works on a stopped box, and like rmdir it only removes an empty
+	# dir, so it can never delete real files.
+	inc file delete "$name$path" >/dev/null 2>&1 || true
 	info "Unmounted $path from $name"
 }
 

@@ -165,6 +165,12 @@ check "list marks missing mount" grep -q " ~/moveme  (missing on host)$" <<<"$ou
 if out=$(as_user "ibx shell </dev/null" 2>&1); then bad "start with missing mount refused"; else check "start with missing mount refused" grep -q "ibx unmount PATH" <<<"$out"; fi
 as_user "ibx unmount ~/moveme"
 check "box starts after unmounting the missing mount" as_user "ibx shell </dev/null >/dev/null"
+check "unmount of a stopped box removes the leftover mountpoint" incus --project "$project" exec "$box" -- test ! -e "$home/moveme"
+
+echo "== persisted dir deleted on host"
+as_user "ibx stop && rm -rf ~/.local/share/ibx/state/.ssh"
+check "box starts with a deleted persisted dir" as_user "ibx shell </dev/null >/dev/null"
+check "deleted persisted dir is recreated" test -d "$home/.local/share/ibx/state/.ssh"
 
 echo "== rm"
 as_user "ibx rm -y"
