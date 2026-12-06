@@ -73,8 +73,8 @@ check "no-selection error hints ibx set" grep -q "ibx set NAME" <<<"$out"
 if as_user "ibx set nosuchbox" >/dev/null 2>&1; then bad "set unknown box refused"; else ok "set unknown box refused"; fi
 as_user "ibx set $box"
 check "set shows selection" test "$(as_user "ibx set")" = "$box"
-# Mount via the selection (one argument = PATH).
-as_user "ibx mount ~/code/foo"
+# Mount via the selection. No PATH mounts $PWD.
+as_user "cd ~/code/foo && ibx mount"
 
 echo "== exec in mounted dir"
 out=$(as_user "cd ~/code/foo && ibx exec -- bash -c 'id -u; pwd; echo \$CLAUDE_CONFIG_DIR; touch made-in-box; echo state1 > ~/.claude/marker; sudo -n true && echo SUDO_OK; stat -c %u ~ ~/.config ~/.local/share ~/code; git --version'" 2>&1)
@@ -110,7 +110,14 @@ echo "== list"
 out=$(as_user "ibx list" 2>&1)
 echo "$out"
 check "list marks selected box" grep -q "^\* $box " <<<"$out"
-check "list shows mount" grep -q "mount $home/code/foo" <<<"$out"
+check "list shows mount" grep -q "mounts *~/code/foo$" <<<"$out"
+
+echo "== forward"
+as_user "ibx forward 18080"
+check "forward device added" bash -c "incus --project $project config device show $box | grep -q '^f-18080:'"
+out=$(as_user "ibx list" 2>&1)
+check "list shows forward" grep -q "forwards *18080$" <<<"$out"
+if as_user "ibx forward 18080" >/dev/null 2>&1; then bad "forward twice refused"; else ok "forward twice refused"; fi
 
 echo "== ssh share"
 as_user "rm -f ~/agent.sock; ssh-agent -a ~/agent.sock >/dev/null"
@@ -127,6 +134,7 @@ echo "$out"
 check "persisted state survives nuke" grep -qx state1 <<<"$out"
 check "mount survives nuke" grep -qx made-in-box <<<"$out"
 check "user recreated after nuke" grep -qx "$user" <<<"$out"
+check "forward survives nuke" bash -c "incus --project $project config device show $box | grep -q '^f-18080:'"
 out=$(as_user "$agents_cmd" 2>&1)
 echo "$out"
 for a in OPENCODE PI CLAUDE; do check "$a runs after nuke" grep -qx "${a}_OK" <<<"$out"; done
@@ -135,8 +143,10 @@ check "nuke relinked agents without reinstalling" test "$(tail -n 2 <<<"$out")" 
 echo "== unmount"
 as_user "ibx unmount ~/code/foo"
 check "unmount removes the leftover mountpoint" incus --project "$project" exec "$box" -- test ! -e "$home/code/foo"
+as_user "ibx unforward 18080"
 out=$(as_user "ibx list" 2>&1)
-check "mount gone from list" bash -c "! grep -q 'mount ' <<<'$out'"
+check "mount gone from list" bash -c "! grep -q 'mounts' <<<'$out'"
+check "forward gone from list" bash -c "! grep -q 'forwards' <<<'$out'"
 
 echo "== rm"
 as_user "ibx rm -y"

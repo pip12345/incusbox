@@ -13,9 +13,12 @@ Requires incus access (for example membership in `incus-admin`).
 ```sh
 cp ibx ~/.local/bin/
 ibx init
+echo 'eval "$(ibx completion)"' >>~/.bashrc   # optional: tab completion
 ```
 
-`ibx init` writes `~/.config/ibx/config` and `~/.config/ibx/setup.sh`. Edit them to change the image, the persisted directories, the packages a box gets, or GPU passthrough.
+The mount picker (a bare `ibx`) needs [fzf](https://github.com/junegunn/fzf), for example `sudo dnf install fzf`. Everything else works without it.
+
+`ibx init` writes `~/.config/ibx/config` and `~/.config/ibx/setup.sh`. Edit them with `ibx edit` and `ibx edit setup` to change the image, the persisted directories, the packages a box gets, or GPU passthrough.
 
 GPU passthrough (`IBX_GPU=nvidia`, the default) needs `nvidia-container-toolkit` on the host. `ibx init` tells you how to install it.
 
@@ -24,12 +27,16 @@ GPU passthrough (`IBX_GPU=nvidia`, the default) needs `nvidia-container-toolkit`
 ```sh
 ibx create work
 ibx set work                        # all other commands use this box
-ibx mount ~/code/foo
-cd ~/code/foo && ibx exec -- opencode   # run an agent (or anything) here
-ibx shell                           # login shell
+cd ~/code/foo && ibx mount          # share the current directory
+ibx exec -- opencode                # run an agent (or anything) here
+ibx shell                           # login shell, in $PWD if it is mounted
+ibx                                 # pick a mount: enter = shell there, ctrl-d = unmount
+ibx forward 5173                    # localhost:5173 on the host reaches the box
 ibx ssh git@github.com              # log in on the host, share that login until Ctrl-C
-ibx nuke                            # fresh OS, keeps state and mounts
+ibx nuke                            # fresh OS, keeps state, mounts and forwards
 ```
+
+`ibx forward` connects to `127.0.0.1` inside the box. A server that listens only on `::1` (some dev servers do when told `localhost`) is not reachable. Start it with `--host 127.0.0.1` in that case.
 
 Run `ibx help` for all commands.
 

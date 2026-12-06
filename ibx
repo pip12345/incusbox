@@ -34,15 +34,24 @@ Usage:
   ibx init                Set up project, config and state dir (once)
   ibx create NAME         Create a box
   ibx set [NAME]          Select the box the other commands use (no NAME: show it)
-  ibx list                Boxes, IPs, mounts, SSH shares (* = selected)
+  ibx list                Boxes, IPs, mounts, forwards, SSH shares (* = selected)
+  ibx edit [setup]        Open the config (or setup.sh) in $EDITOR
+  ibx completion          Print bash completion. Add to ~/.bashrc:
+                            eval "$(ibx completion)"
 
 On the selected box:
+  ibx                     Pick a mount (needs fzf): enter opens a shell there,
+                          ctrl-d unmounts it
   ibx exec -- CMD...      Run CMD as you in $PWD
-  ibx shell               Login shell as you
-  ibx mount PATH [--ro]   Share a host path at the same path inside
+  ibx shell               Login shell as you (in $PWD if it is mounted)
+  ibx mount [PATH] [--ro] Share a host path (default $PWD) at the same path inside
   ibx unmount PATH        Stop sharing a path
+  ibx forward PORT        Forward localhost:PORT on this host to localhost:PORT
+                          in the box. Servers in the box must listen on
+                          127.0.0.1 or 0.0.0.0, not only on ::1
+  ibx unforward PORT      Stop forwarding a port
   ibx ssh [USER@]HOST     Log in to HOST here and share that login until Ctrl-C
-  ibx nuke [-y]           Fresh OS (state and mounts survive)
+  ibx nuke [-y]           Fresh OS (state, mounts and forwards survive)
   ibx stop                Stop the box
   ibx rm [-y]             Delete the box (shared state is kept)
 
@@ -164,15 +173,19 @@ box_status() { inc info "$1" | awk '/^Status:/ {print $2; exit}'; }
 # same device: p-* for persisted dirs, m-* for user mounts.
 dev_name() { printf '%s-%s' "$1" "$(printf '%s' "$2" | sha256sum | cut -c1-12)"; }
 
-# Print "<device>\t<path>" for the box's devices whose name starts with "$2-".
+# Print "<device>\t<path>\t<readonly>" for the box's devices whose name starts
+# with "$2-" and that have a path. <readonly> is "true" or "false".
 box_devices() {
 	inc config device show "$1" | awk -v pre="$2-" '
-		/^[^ ]/ { dev = $0; sub(/:$/, "", dev); next }
-		/^  path:/ && index(dev, pre) == 1 {
-			p = $0; sub(/^  path: /, "", p)
-			if (p ~ /^".*"$/ || p ~ /^'\''.*'\''$/) p = substr(p, 2, length(p) - 2)
-			print dev "\t" p
-		}'
+		function unquote(v) {
+			if (v ~ /^".*"$/ || v ~ /^'\''.*'\''$/) v = substr(v, 2, length(v) - 2)
+			return v
+		}
+		function flush() { if (index(dev, pre) == 1 && p != "") print dev "\t" p "\t" ro }
+		/^[^ ]/ { flush(); dev = $0; sub(/:$/, "", dev); p = ""; ro = "false"; next }
+		/^  path:/ { p = $0; sub(/^  path: /, "", p); p = unquote(p) }
+		/^  readonly:/ { ro = unquote($2) }
+		END { flush() }'
 }
 
 # Captures the output first: with pipefail, "incus ... | grep -q" can report
@@ -310,7 +323,7 @@ setup_failed_hint() {
 # User mounts (m-*) are left alone.
 apply_config() {
 	local name=$1 dev path p
-	while IFS=$'\t' read -r dev path; do
+	while IFS=$'\t' read -r dev path _; do
 		inc config device remove "$name" "$dev" >/dev/null
 	done < <(box_devices "$name" p)
 	for p in "${IBX_PERSIST[@]}"; do
@@ -519,7 +532,8 @@ cmd_mount() {
 		esac
 		shift
 	done
-	((${#args[@]} == 1)) || die "usage: ibx mount PATH [--ro]"
+	((${#args[@]} == 0)) && args=("$PWD")
+	((${#args[@]} == 1)) || die "usage: ibx mount [PATH] [--ro]"
 	use_box
 	local name=$BOX path dev
 	path=$(realpath -e -- "${args[0]}") || die "no such path: ${args[0]}"
@@ -537,8 +551,12 @@ cmd_mount() {
 cmd_unmount() {
 	(($# == 1)) || die "usage: ibx unmount PATH"
 	use_box
-	local name=$BOX path dev
-	path=$(realpath -m -- "$1")
+	unmount_path "$BOX" "$(realpath -m -- "$1")"
+}
+
+# unmount_path NAME PATH. PATH must be absolute and normalized.
+unmount_path() {
+	local name=$1 path=$2 dev
 	dev=$(dev_name m "$path")
 	has_device "$name" "$dev" || die "$path is not mounted in $name"
 	inc config device remove "$name" "$dev" >/dev/null
@@ -551,11 +569,39 @@ cmd_unmount() {
 	info "Unmounted $path from $name"
 }
 
+# A forward is a proxy device named f-<port>. The host side listens on
+# 127.0.0.1 only, so other machines on the network cannot reach the box.
+valid_port() { [[ $1 =~ ^[1-9][0-9]{0,4}$ ]] && (($1 <= 65535)); }
+
+# Prints the box's forwarded ports, one per line, sorted.
+box_forwards() { box_device_names "$1" | sed -n 's/^f-//p' | sort -n; }
+
+cmd_forward() {
+	(($# == 1)) || die "usage: ibx forward PORT"
+	local port=$1
+	valid_port "$port" || die "invalid port: $port"
+	use_box
+	has_device "$BOX" "f-$port" && die "port $port is already forwarded from $BOX"
+	inc config device add "$BOX" "f-$port" proxy \
+		listen="tcp:127.0.0.1:$port" connect="tcp:127.0.0.1:$port" >/dev/null
+	info "Forwarded localhost:$port to $BOX"
+}
+
+cmd_unforward() {
+	(($# == 1)) || die "usage: ibx unforward PORT"
+	local port=$1
+	valid_port "$port" || die "invalid port: $port"
+	use_box
+	has_device "$BOX" "f-$port" || die "port $port is not forwarded from $BOX"
+	inc config device remove "$BOX" "f-$port" >/dev/null
+	info "Stopped forwarding localhost:$port to $BOX"
+}
+
 # Prints $PWD if it is inside one of the box's mounts.
 mounted_workdir() {
 	local pwd dev path
 	pwd=$(pwd -P)
-	while IFS=$'\t' read -r dev path; do
+	while IFS=$'\t' read -r dev path _; do
 		if [[ $pwd == "$path" || $pwd == "$path"/* ]]; then
 			printf '%s' "$pwd"
 			return 0
@@ -652,19 +698,155 @@ end_ssh_share() {
 	info "SSH sharing with $SSH_BOX stopped"
 }
 
+# Prints PATH with a leading $HOME replaced by ~, for display only.
+# shellcheck disable=SC2088 # a literal ~ is the point
+tilde() {
+	case $1 in
+	"$HOME") printf '~' ;;
+	"$HOME"/*) printf '~/%s' "${1#"$HOME"/}" ;;
+	*) printf '%s' "$1" ;;
+	esac
+}
+
 cmd_list() {
-	local name state ip dev path mark selected
-	selected=$(selected_box || true)
-	printf '  %-16s %-8s %-16s %s\n' NAME STATE IPV4 SSH
+	local names=() states=() ips=() name state ip width=0 i
 	while IFS=, read -r name state ip; do
-		clean_stale_ssh "$name"
-		mark=' '
-		[[ $name == "$selected" ]] && mark='*'
-		printf '%s %-16s %-8s %-16s %s\n' "$mark" "$name" "$state" "${ip%% *}" "$(ssh_dests "$name")"
-		while IFS=$'\t' read -r dev path; do
-			printf '    mount %s\n' "$path"
-		done < <(box_devices "$name" m)
+		names+=("$name")
+		states+=("${state,,}")
+		ips+=("${ip%% *}")
+		((${#name} > width)) && width=${#name}
 	done < <(inc list -f csv -c ns4)
+	if ((${#names[@]} == 0)); then
+		info "No boxes. Run: ibx create NAME"
+		return 0
+	fi
+	local bold='' green='' dim='' reset=''
+	if [[ -t 1 && -z ${NO_COLOR:-} ]]; then
+		bold=$'\e[1m' green=$'\e[32m' dim=$'\e[2m' reset=$'\e[0m'
+	fi
+	local selected mark name_color state_color label dev path ro suffix forwards dests
+	selected=$(selected_box || true)
+	for i in "${!names[@]}"; do
+		name=${names[i]} state=${states[i]} ip=${ips[i]}
+		clean_stale_ssh "$name"
+		if ((i > 0)); then echo; fi
+		mark=' ' name_color=''
+		if [[ $name == "$selected" ]]; then mark='*' name_color=$bold; fi
+		case $state in
+		running) state_color=$green ;;
+		stopped) state_color=$dim ;;
+		*) state_color='' ;;
+		esac
+		printf '%s %s%-*s%s  %s%s%s' "$mark" "$name_color" "$width" "$name" "$reset" "$state_color" "$state" "$reset"
+		if [[ -n $ip ]]; then printf '  %s' "$ip"; fi
+		echo
+		label=mounts
+		while IFS=$'\t' read -r dev path ro; do
+			suffix=''
+			if [[ $ro == true ]]; then suffix='  (read-only)'; fi
+			printf '    %-9s %s%s\n' "$label" "$(tilde "$path")" "$suffix"
+			label=''
+		done < <(box_devices "$name" m)
+		forwards=$(box_forwards "$name" | paste -sd ' ')
+		if [[ -n $forwards ]]; then printf '    %-9s %s\n' forwards "${forwards// /, }"; fi
+		dests=$(ssh_dests "$name")
+		if [[ -n $dests ]]; then printf '    %-9s %s\n' ssh "${dests// /, }"; fi
+	done
+}
+
+# Picks one of the selected box's mounts with fzf. fzf runs again after an
+# unmount so the list stays current.
+cmd_pick() {
+	command -v fzf >/dev/null || die "the mount picker needs fzf (sudo dnf install fzf). See: ibx help"
+	use_box
+	local lines dev path ro suffix out key
+	while :; do
+		lines=()
+		while IFS=$'\t' read -r dev path ro; do
+			suffix=''
+			if [[ $ro == true ]]; then suffix='  (read-only)'; fi
+			lines+=("$path"$'\t'"$(tilde "$path")$suffix")
+		done < <(box_devices "$BOX" m)
+		if ((${#lines[@]} == 0)); then
+			info "No mounts in $BOX. Run: ibx mount PATH"
+			return 0
+		fi
+		# Each line is "<path>\t<display>": fzf shows the display field and
+		# prints the whole line, so the real path comes back unchanged.
+		out=$(printf '%s\n' "${lines[@]}" | fzf --delimiter='\t' --with-nth=2 --expect=ctrl-d \
+			--prompt="$BOX> " --header='enter: shell   ctrl-d: unmount   esc: quit') || return 0
+		key=${out%%$'\n'*}
+		path=${out#*$'\n'}
+		path=${path%%$'\t'*}
+		if [[ $key == ctrl-d ]]; then
+			unmount_path "$BOX" "$path"
+		else
+			ensure_running "$BOX"
+			run_as_user "$BOX" "$path" bash -l
+		fi
+	done
+}
+
+cmd_edit() {
+	(($# <= 1)) || die "usage: ibx edit [setup]"
+	local file
+	case ${1:-} in
+	'') file=$CONFIG_FILE ;;
+	setup) file=$SETUP_FILE ;;
+	*) die "usage: ibx edit [setup]" ;;
+	esac
+	[[ -f $file ]] || die "no $file. Run: ibx init"
+	# Unquoted on purpose: editors are often set with arguments, e.g. "code --wait".
+	# shellcheck disable=SC2086
+	exec ${VISUAL:-${EDITOR:-vi}} "$file"
+}
+
+cmd_completion() {
+	(($# == 0)) || die "usage: ibx completion"
+	cat <<'EOF'
+_ibx() {
+	local cur=${COMP_WORDS[COMP_CWORD]} words=''
+	COMPREPLY=()
+	if ((COMP_CWORD == 1)); then
+		words='init create set list edit completion help exec shell mount unmount forward unforward ssh nuke stop rm'
+	elif ((COMP_CWORD == 2)); then
+		case ${COMP_WORDS[1]} in
+		set) words=$(ibx _complete boxes 2>/dev/null) ;;
+		unforward) words=$(ibx _complete forwards 2>/dev/null) ;;
+		edit) words=setup ;;
+		mount)
+			compopt -o filenames
+			COMPREPLY=($(compgen -d -- "$cur"))
+			return
+			;;
+		unmount)
+			local IFS=$'\n'
+			compopt -o filenames
+			COMPREPLY=($(compgen -W "$(ibx _complete mounts 2>/dev/null)" -- "$cur"))
+			return
+			;;
+		esac
+	fi
+	COMPREPLY=($(compgen -W "$words" -- "$cur"))
+}
+complete -F _ibx ibx
+EOF
+}
+
+# Internal, used by the completion script: prints names one per line.
+cmd__complete() {
+	case ${1:-} in
+	boxes) inc list -f csv -c n ;;
+	mounts)
+		use_box
+		box_devices "$BOX" m | cut -f2
+		;;
+	forwards)
+		use_box
+		box_forwards "$BOX"
+		;;
+	*) die "usage: ibx _complete boxes|mounts|forwards" ;;
+	esac
 }
 
 cmd_stop() {
@@ -698,15 +880,20 @@ cmd_set() {
 
 main() {
 	[[ $USER_ID != 0 ]] || die "run ibx as your normal user, not root"
+	# A bare "ibx" opens the mount picker, but only interactively and after
+	# init. Otherwise it prints help, so scripts and first-time users never
+	# land in fzf.
+	if (($# == 0)) && [[ -t 0 && -t 1 && -f $CONFIG_FILE ]]; then set -- pick; fi
 	local cmd=${1:-help}
 	(($#)) && shift
 	case $cmd in
 	help | -h | --help) usage; return 0 ;;
-	init) cmd_init "$@"; return ;;
+	init | edit | completion) "cmd_$cmd" "$@"; return ;;
 	esac
 	load_config
 	case $cmd in
-	create | set | list | exec | shell | mount | unmount | ssh | nuke | stop | rm) "cmd_$cmd" "$@" ;;
+	create | set | list | exec | shell | mount | unmount | forward | unforward | ssh | nuke | stop | rm | pick) "cmd_$cmd" "$@" ;;
+	_complete) cmd__complete "$@" ;;
 	*) die "unknown command: $cmd (see ibx help)" ;;
 	esac
 }
