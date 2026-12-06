@@ -1,6 +1,6 @@
 ---
 id: ibx-hwoj
-status: in_progress
+status: closed
 deps: [ibx-p39k]
 links: []
 created: 2026-12-05T22:05:52Z
@@ -45,3 +45,7 @@ Implemented. Verified by test/smoke.sh: config/setup.sh written once and never o
 **2026-12-05T23:51:58Z**
 
 Changed: ~/.local/bin is no longer persisted (collects junk from pip/npm/agents). Default setup.sh installs opencode/pi/claude as the user if missing, else just recreates the ~/.local/bin launchers from the persisted installs. setup.sh runs with incus exec -T so installers that prompt via /dev/tty skip their questions. Verified by smoke test: all three run after create and after nuke, nuke does not reinstall (version counts unchanged). 35/35 pass.
+
+**2026-12-06T00:57:53Z**
+
+ibx init worked on the host: project ibx was created and mainbox runs with root disk + network from the default profile.

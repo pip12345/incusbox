@@ -17,3 +17,7 @@ Things only testable on the host:
 3. ibx ssh: ssh -T git@github.com from the box works while shared and fails after Ctrl-C. Also kill -9 the ibx ssh process and check the next ibx command removes the share.
 4. Interactive ibx open / ibx shell (TTY, colors).
 
+
+**2026-12-06T00:57:53Z**
+
+1 done (project creation). 2 partly: runtime injects libs, NVML fails (see ibx-6ge5). 3 (ibx ssh) and 4 (interactive use) still to check.

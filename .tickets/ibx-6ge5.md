@@ -21,3 +21,7 @@ Host needs nvidia-container-toolkit (incus resource info shows empty CUDA fields
 **2026-12-05T22:12:50Z**
 
 Implemented. Verified: create fails before creating anything when the toolkit is missing, with install instructions. NOT verified: a running box with nvidia.runtime=true (host has no toolkit yet).
+
+**2026-12-06T00:57:53Z**
+
+On the host the toolkit is now installed: mainbox has /dev/nvidia*, renderD129 and an injected nvidia-smi. But nvidia-smi fails with 'Failed to initialize NVML: Unknown Error', also as root. Not investigated yet.

@@ -1,6 +1,6 @@
 ---
 id: ibx-1uhc
-status: open
+status: closed
 deps: [ibx-fmco]
 links: []
 created: 2026-12-05T22:05:52Z
@@ -21,3 +21,7 @@ Scripts in the old container at /var/tmp/ibx-migrate: pack.sh (run there as root
 Finding: opencode project id for non-git dirs is sha1('directory:' + path), so moving a project changes its id. migrate.py recomputes it and updates every project_id column and the shell/<id> folder. Without this opencode creates a new empty project and old sessions vanish.
 Finding: pi's claude-agent provider needs the claude executable (PATH or PI_CLAUDE_PATH) and CLAUDE_CONFIG_DIR.
 Dry run as a uid-1001 user with home /home/tester: opencode session list shows all 11 sessions, claude -p --resume works, pi -c recalls the migrated session.
+
+**2026-12-06T00:57:53Z**
+
+Done. The agent now runs in box mainbox (project ibx) as pip. Verified inside: all persisted dirs mounted, opencode/claude/pi on PATH, sudo, incus access to the old clanker project, ~/code mounted with the ibx repo.
