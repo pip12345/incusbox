@@ -12,7 +12,7 @@ parent: ibx-fmco
 # NVIDIA GPU in every box
 
 Host: RTX 5070 Ti on proprietary driver 620.73.04, plus an AMD iGPU (Radeon 610M).
-Pass only the NVIDIA card (gpu device, vendorid=10de). nvidia.runtime=true + nvidia.driver.capabilities=all so incus injects host driver libs; the box never installs a driver, so host driver updates cannot break it.
+Pass only the NVIDIA card (gpu device, vendorid=10de). nvidia.runtime=true + nvidia.driver.capabilities=all so incus injects host driver libs. The box never installs a driver, so host driver updates cannot break it.
 Host needs nvidia-container-toolkit (incus resource info shows empty CUDA fields, suggesting it is missing). ibx init checks and tells the user.
 
 

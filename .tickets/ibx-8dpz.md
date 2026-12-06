@@ -20,4 +20,4 @@ Same path inside and out so paths in agent output are valid on the host.
 
 **2026-12-05T22:12:50Z**
 
-Implemented and verified: files made in the box are owned by the user on the host; unmount works. Refuses mounting $HOME or its ancestors (would hide the box home and persisted dirs).
+Implemented and verified: files made in the box are owned by the user on the host. Unmount works. Refuses mounting $HOME or its ancestors (would hide the box home and persisted dirs).

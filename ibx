@@ -47,7 +47,7 @@ On the selected box:
   ibx mount PATH [--ro]   Share a host path at the same path inside
   ibx unmount PATH        Stop sharing a path
   ibx ssh                 Share your SSH agent until Ctrl-C
-  ibx nuke [-y]           Fresh OS; state and mounts survive
+  ibx nuke [-y]           Fresh OS (state and mounts survive)
   ibx stop                Stop the box
   ibx rm [-y]             Delete the box (shared state is kept)
 
@@ -75,7 +75,7 @@ IBX_IMAGE=images:fedora/45
 # tools save files via temp file + rename, which breaks single-file mounts.
 # Applied on create and nuke.
 IBX_PERSIST=(
-	~/.claude                 # claude state; CLAUDE_CONFIG_DIR keeps .claude.json here
+	~/.claude                 # claude state (CLAUDE_CONFIG_DIR keeps .claude.json here)
 	~/.local/share/claude     # claude binaries (setup.sh relinks ~/.local/bin/claude)
 	~/.config/opencode
 	~/.local/share/opencode
@@ -295,8 +295,9 @@ Or set IBX_GPU=none in $CONFIG_FILE"
 
 check_gpu_host() { gpu_host_ready || die "$(gpu_host_help)"; }
 
-# Set while create/nuke runs; tells the user how to recover if setup fails
-# halfway, since the box then exists but is not fully provisioned.
+# Name of the box that create/nuke is setting up. If setup fails halfway, the
+# box exists but is not fully provisioned, so the exit trap tells the user how
+# to recover.
 SETUP_BOX=
 setup_failed_hint() {
 	[[ -n $SETUP_BOX ]] || return 0
@@ -329,7 +330,7 @@ apply_config() {
 confirm() {
 	local yes=$1 prompt=$2 answer
 	[[ $yes == 1 ]] && return 0
-	[[ -t 0 ]] || die "not a terminal; pass -y to confirm"
+	[[ -t 0 ]] || die "not a terminal. Pass -y to confirm"
 	read -rp "$prompt [y/N] " answer
 	[[ $answer == [yY] ]] || die "aborted"
 }

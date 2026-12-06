@@ -30,5 +30,5 @@ Results (tested in throwaway container ibxt-mech, project clanker, incus 7.7):
 - CLAUDE_CONFIG_DIR=X: claude writes X/.claude.json and nothing in $HOME.
 - gpu device vendorid=10de passes /dev/nvidia* and renderD129 without any toolkit.
 - nvidia.runtime=true fails: 'The NVIDIA container tools couldn't be found' -> host lacks nvidia-container-toolkit.
-- Not testable from here: new project defaults (cert restricted to clanker); proxy devices (clanker has restricted.devices.proxy unset = block).
-- environment.* only reaches the incus exec process; su -l resets env. So box env (PATH, CLAUDE_CONFIG_DIR, SSH_AUTH_SOCK) goes in /etc/profile.d/ibx.sh, not environment.*.
+- Not testable from here: new project defaults (cert restricted to clanker). Proxy devices (clanker has restricted.devices.proxy unset = block).
+- environment.* only reaches the incus exec process. Su -l resets env. So box env (PATH, CLAUDE_CONFIG_DIR, SSH_AUTH_SOCK) goes in /etc/profile.d/ibx.sh, not environment.*.
