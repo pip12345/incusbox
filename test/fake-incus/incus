@@ -1,0 +1,57 @@
+#!/bin/bash
+# Fake incus for testing "ibx ssh" without incus access. The box "fake" is
+# this machine: exec runs commands locally as root, and a proxy device is a
+# root socat relay (like incus's forkproxy, which connects as host root).
+set -euo pipefail
+st=${FAKE_INCUS_STATE:?}
+mkdir -p "$st/dev" "$st/keys"
+[[ ${1:-} == --project ]] && shift 2
+case "$1 ${2:-}" in
+"info "*) echo "Status: RUNNING" ;;
+"list "*) echo "fake,RUNNING," ;;
+"config device")
+	case $3 in
+	show)
+		for f in "$st"/dev/*; do
+			[[ -e $f && $f != *.pid ]] || continue
+			echo "$(basename "$f"):"
+			sed 's/^/  /' "$f"
+		done
+		;;
+	add)
+		dev=$5 type=$6
+		shift 6
+		printf 'type: %s\n' "$type" >"$st/dev/$dev"
+		printf '%s\n' "$@" | sed 's/=/: /' >>"$st/dev/$dev"
+		if [[ $type == proxy ]]; then
+			declare -A o
+			for kv in "$@"; do o[${kv%%=*}]=${kv#*=}; done
+			sudo socat "UNIX-LISTEN:${o[listen]#unix:},fork,user=${o[uid]},group=${o[gid]},mode=600" \
+				"UNIX-CONNECT:${o[connect]#unix:}" </dev/null >/dev/null 2>&1 &
+			echo $! >"$st/dev/$dev.pid"
+			sleep 0.3
+		fi
+		;;
+	remove)
+		dev=$5
+		if [[ -f $st/dev/$dev.pid ]]; then
+			sudo pkill -P "$(cat "$st/dev/$dev.pid")" 2>/dev/null || true
+			sudo kill "$(cat "$st/dev/$dev.pid")" 2>/dev/null || true
+			sudo rm -f "$(awk '/^listen:/ {sub(/^listen: unix:/, ""); print}' "$st/dev/$dev")"
+			rm -f "$st/dev/$dev.pid"
+		fi
+		rm -f "$st/dev/$dev"
+		;;
+	esac
+	;;
+"config set") kv=$4; printf '%s' "${kv#*=}" >"$st/keys/${kv%%=*}" ;;
+"config get") cat "$st/keys/$4" 2>/dev/null || true; echo ;;
+"config unset") rm -f "$st/keys/$4" ;;
+"exec "*)
+	shift 2
+	while [[ $1 != -- ]]; do shift; done
+	shift
+	exec sudo "$@"
+	;;
+*) echo "fake incus: unsupported: $*" >&2; exit 1 ;;
+esac

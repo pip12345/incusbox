@@ -27,7 +27,7 @@ ibx set work                        # all other commands use this box
 ibx mount ~/code/foo
 cd ~/code/foo && ibx exec -- opencode   # run an agent (or anything) here
 ibx shell                           # login shell
-ibx ssh                             # share your SSH agent until Ctrl-C
+ibx ssh git@github.com              # log in on the host, share that login until Ctrl-C
 ibx nuke                            # fresh OS, keeps state and mounts
 ```
 
@@ -36,3 +36,5 @@ Run `ibx help` for all commands.
 ## Testing
 
 `test/smoke.sh` runs an end-to-end test against real incus from inside a container whose incus client is trusted by the host. See the comments in `test/smoke.sh` and `test/incus`.
+
+`test/ssh.sh` tests `ibx ssh` without incus, using a fake incus and a local sshd. Run it inside a disposable box. See its header for what it touches.

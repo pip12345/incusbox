@@ -17,11 +17,6 @@ SETUP_FILE="$CONFIG_DIR/setup.sh"
 STATE_DIR="$HOME/.local/share/ibx/state"
 # Name of the box commands use when NAME is omitted (set with "ibx set").
 SELECTED_FILE="$HOME/.local/state/ibx/selected"
-# Where the shared host SSH agent appears inside a box. /etc/profile.d/ibx.sh
-# points SSH_AUTH_SOCK here.
-BOX_SSH_SOCK=/run/ibx-ssh-agent.sock
-SSH_DEVICE=ibx-ssh-agent
-SSH_OWNER_KEY=user.ibx.ssh-owner
 
 USER_NAME=$(id -un)
 USER_ID=$(id -u)
@@ -46,7 +41,7 @@ On the selected box:
   ibx shell               Login shell as you
   ibx mount PATH [--ro]   Share a host path at the same path inside
   ibx unmount PATH        Stop sharing a path
-  ibx ssh                 Share your SSH agent until Ctrl-C
+  ibx ssh [USER@]HOST     Log in to HOST here and share that login until Ctrl-C
   ibx nuke [-y]           Fresh OS (state and mounts survive)
   ibx stop                Stop the box
   ibx rm [-y]             Delete the box (shared state is kept)
@@ -180,7 +175,15 @@ box_devices() {
 		}'
 }
 
-has_device() { inc config device show "$1" | grep -q "^$2:$"; }
+# Captures the output first: with pipefail, "incus ... | grep -q" can report
+# no match when grep exits early and incus dies of SIGPIPE.
+has_device() {
+	local devices
+	devices=$(inc config device show "$1")
+	grep -q "^$2:$" <<<"$devices"
+}
+
+box_device_names() { inc config device show "$1" | awk '/^[^ ]/ { sub(/:$/, ""); print }'; }
 
 # incus refuses to unset a key that is not set.
 unset_key() {
@@ -221,7 +224,7 @@ fix_owners() { run_in_box "$1" "$FIX_OWNERS_SCRIPT" "$USER_ID" "$GROUP_ID" "$HOM
 # shellcheck disable=SC2016 # expands inside the box
 PROVISION_SCRIPT='
 set -euo pipefail
-user=$1 uid=$2 group=$3 gid=$4 home=$5 sock=$6
+user=$1 uid=$2 group=$3 gid=$4 home=$5
 if ! getent group "$gid" >/dev/null; then groupadd -g "$gid" "$group"; fi
 if ! getent passwd "$user" >/dev/null; then
 	if other=$(getent passwd "$uid"); then
@@ -242,7 +245,6 @@ case ":\$PATH:" in
 *) PATH="\$HOME/.local/bin:\$HOME/.opencode/bin:\$PATH" ;;
 esac
 export CLAUDE_CONFIG_DIR="\$HOME/.claude"
-export SSH_AUTH_SOCK=$sock
 EOF
 '
 
@@ -263,7 +265,7 @@ provision() {
 	wait_for_network "$name"
 	info "Creating user $USER_NAME in $name"
 	run_in_box "$name" "$PROVISION_SCRIPT" \
-		"$USER_NAME" "$USER_ID" "$GROUP_NAME" "$GROUP_ID" "$HOME" "$BOX_SSH_SOCK"
+		"$USER_NAME" "$USER_ID" "$GROUP_NAME" "$GROUP_ID" "$HOME"
 	fix_owners "$name"
 	[[ -f $SETUP_FILE ]] || die "missing $SETUP_FILE. Run: ibx init"
 	info "Running $SETUP_FILE in $name"
@@ -352,16 +354,87 @@ owner_alive() {
 	[[ $now == "$token" ]]
 }
 
+# Each "ibx ssh DEST" share in a box consists of:
+#   - proxy device ssh-<id>: the host's ssh control socket for DEST, exposed
+#     in the box at /run/ibx-ssh-<id>.sock
+#   - /etc/ssh/ssh_config.d/05-ibx-<id>.conf in the box: routes "ssh DEST"
+#     through that socket
+#   - config key user.ibx.ssh-<id>: "<ibx proc_token> <ssh master proc_token> <DEST>"
+# <id> is derived from DEST, so one destination can be shared once per box.
+ssh_id() { printf '%s' "$1" | sha256sum | cut -c1-12; }
+ssh_box_conf() { printf '/etc/ssh/ssh_config.d/05-ibx-%s.conf' "$1"; }
+ssh_box_sock() { printf '/run/ibx-ssh-%s.sock' "$1"; }
+
+# Box side of one share: an ssh config file for DEST, plus the ssh wrapper.
+# ProxyCommand false makes "ssh DEST" fail instead of opening its own
+# connection if the control socket is gone.
+#
+# The wrapper exists because the share socket reaches the box through an incus
+# proxy device, which relays bytes but cannot pass file descriptors. Normal
+# ssh multiplexing passes the client's stdin/stdout that way and fails, so for
+# ibx share sockets ssh must use the multiplexer's proxy mode (-O proxy). There
+# is no ssh_config option for that. The wrapper asks ssh which ControlPath a
+# command would use and adds -O proxy only for ibx share sockets.
+# shellcheck disable=SC2016 # expands inside the box
+SSH_CONF_SCRIPT='
+set -eu
+mkdir -p "$(dirname "$1")"
+cat >"$1" <<EOF
+# Written by ibx ssh. Removed when the share ends.
+Host $2
+	ControlPath $3
+	ControlMaster no
+	ProxyCommand false
+EOF
+cat >/usr/local/bin/ssh <<"EOF"
+#!/bin/sh
+# Installed by ibx. Uses proxy mode for connections shared by "ibx ssh".
+case " $* " in *" -O"*) exec /usr/bin/ssh "$@" ;; esac
+cp=$(/usr/bin/ssh -G "$@" 2>/dev/null | awk '\''$1 == "controlpath" { print $2; exit }'\'')
+case $cp in /run/ibx-ssh-*.sock) exec /usr/bin/ssh -O proxy "$@" ;; esac
+exec /usr/bin/ssh "$@"
+EOF
+chmod 0755 /usr/local/bin/ssh
+'
+
+# Removes all parts of a share. Works on half-created shares too.
+remove_ssh_share() {
+	local name=$1 id=$2
+	if has_device "$name" "ssh-$id"; then inc config device remove "$name" "ssh-$id" >/dev/null; fi
+	unset_key "$name" "user.ibx.ssh-$id"
+	if [[ $(box_status "$name") == RUNNING ]]; then
+		inc exec "$name" -- rm -f "$(ssh_box_conf "$id")" </dev/null
+	fi
+}
+
 # A share whose ibx process died without cleaning up (kill -9, crash) is
-# removed by the next ibx command that touches the box.
+# removed by the next ibx command that touches the box. Its ssh master was a
+# child of that ibx process and survives it, so it is killed here too.
 clean_stale_ssh() {
-	local name=$1 owner
-	has_device "$name" "$SSH_DEVICE" || return 0
-	owner=$(inc config get "$name" "$SSH_OWNER_KEY")
-	if [[ -n $owner ]] && owner_alive "$owner"; then return 0; fi
-	info "Removing leftover SSH share from $name"
-	inc config device remove "$name" "$SSH_DEVICE" >/dev/null
-	unset_key "$name" "$SSH_OWNER_KEY"
+	local name=$1 dev id owner devs ibx_token master_token
+	mapfile -t devs < <(box_device_names "$name")
+	for dev in "${devs[@]}"; do
+		[[ $dev == ssh-* ]] || continue
+		id=${dev#ssh-}
+		owner=$(inc config get "$name" "user.ibx.ssh-$id")
+		read -r ibx_token master_token _ <<<"$owner"
+		if [[ -n $ibx_token ]] && owner_alive "$ibx_token"; then continue; fi
+		info "Removing leftover SSH share from $name"
+		remove_ssh_share "$name" "$id"
+		if [[ -n $master_token ]] && owner_alive "$master_token"; then kill "${master_token%%:*}" 2>/dev/null || true; fi
+	done
+}
+
+# Prints the destinations currently shared with a box, space-separated.
+ssh_dests() {
+	local name=$1 dev owner devs out=()
+	mapfile -t devs < <(box_device_names "$name")
+	for dev in "${devs[@]}"; do
+		[[ $dev == ssh-* ]] || continue
+		owner=$(inc config get "$name" "user.ibx.${dev}")
+		out+=("${owner##* }")
+	done
+	printf '%s' "${out[*]}"
 }
 
 # ---------------------------------------------------------------- commands
@@ -520,52 +593,65 @@ cmd_shell() {
 	run_as_user "$name" "$dir" bash -l
 }
 
+# Shares one logged-in SSH connection with the box, the way devbox does. ssh
+# logs in on the host with your keys, ~/.ssh/config and prompts. The box only
+# gets that connection's control socket, so it can reach DEST and nothing
+# else. Ctrl-C closes the connection and every session running over it.
 cmd_ssh() {
-	(($# == 0)) || die "usage: ibx ssh"
-	[[ -n ${SSH_AUTH_SOCK:-} && -S $SSH_AUTH_SOCK ]] || die "no SSH agent on this host (SSH_AUTH_SOCK is not a socket)"
+	(($# == 1)) || die "usage: ibx ssh [USER@]HOST"
+	local dest=$1 host=${1##*@}
+	[[ $host =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || die "invalid destination: $dest"
 	use_box
-	local name=$BOX
-	has_device "$name" "$SSH_DEVICE" && die "SSH is already shared with $name by another ibx ssh"
+	local name=$BOX id sock
+	id=$(ssh_id "$dest")
+	has_device "$name" "ssh-$id" && die "$dest is already shared with $name"
 	ensure_running "$name"
-	inc config set "$name" "$SSH_OWNER_KEY=$(proc_token $$)"
-	SHARED_BOX=$name
-	trap revoke_ssh EXIT
+	SSH_DIR=$(mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/ibx-ssh.XXXXXX")
+	sock=$SSH_DIR/s
+	SSH_BOX=$name
+	SSH_ID=$id
+	trap end_ssh_share EXIT
 	trap 'exit 130' INT TERM HUP
-	inc config device add "$name" "$SSH_DEVICE" proxy bind=instance \
-		connect="unix:$SSH_AUTH_SOCK" listen="unix:$BOX_SSH_SOCK" \
-		uid="$USER_ID" gid="$GROUP_ID" mode=0600 >/dev/null
-	info "SSH agent shared with $name. Press Ctrl-C to stop."
-	while :; do
-		sleep 3600 &
-		SLEEP_PID=$!
-		wait "$SLEEP_PID" || true
+	info "Logging in to $dest"
+	ssh -M -S "$sock" -N -o ControlPersist=no \
+		-o ServerAliveInterval=30 -o ServerAliveCountMax=3 "$dest" &
+	SSH_MASTER=$!
+	until ssh -S "$sock" -O check "$dest" >/dev/null 2>&1; do
+		kill -0 "$SSH_MASTER" 2>/dev/null || die "login to $dest failed"
+		sleep 0.3
 	done
+	inc config set "$name" "user.ibx.ssh-$id=$(proc_token $$) $(proc_token "$SSH_MASTER") $dest"
+	inc config device add "$name" "ssh-$id" proxy bind=instance \
+		connect="unix:$sock" listen="unix:$(ssh_box_sock "$id")" \
+		uid="$USER_ID" gid="$GROUP_ID" mode=0600 >/dev/null
+	run_in_box "$name" "$SSH_CONF_SCRIPT" "$(ssh_box_conf "$id")" "$host" "$(ssh_box_sock "$id")"
+	info "Shared $dest with $name. In the box: ssh $dest. Press Ctrl-C to stop."
+	wait "$SSH_MASTER" || true
+	info "Connection to $dest closed"
 }
 
-SHARED_BOX=
-SLEEP_PID=
-revoke_ssh() {
+SSH_BOX=
+SSH_ID=
+SSH_DIR=
+SSH_MASTER=
+end_ssh_share() {
 	trap - EXIT INT TERM HUP
-	[[ -n $SLEEP_PID ]] && kill "$SLEEP_PID" 2>/dev/null
-	[[ -n $SHARED_BOX ]] || return 0
-	if has_device "$SHARED_BOX" "$SSH_DEVICE"; then
-		inc config device remove "$SHARED_BOX" "$SSH_DEVICE" >/dev/null || true
-	fi
-	unset_key "$SHARED_BOX" "$SSH_OWNER_KEY" || true
-	info "SSH sharing with $SHARED_BOX stopped"
+	[[ -n $SSH_BOX ]] || return 0
+	remove_ssh_share "$SSH_BOX" "$SSH_ID" || true
+	if [[ -n $SSH_MASTER ]]; then kill "$SSH_MASTER" 2>/dev/null || true; fi
+	rm -rf "$SSH_DIR"
+	info "SSH sharing with $SSH_BOX stopped"
 }
 
 cmd_list() {
-	local name state ip dev path ssh mark selected
+	local name state ip dev path mark selected
 	selected=$(selected_box || true)
 	printf '  %-16s %-8s %-16s %s\n' NAME STATE IPV4 SSH
 	while IFS=, read -r name state ip; do
 		clean_stale_ssh "$name"
-		ssh=off
-		has_device "$name" "$SSH_DEVICE" && ssh=on
 		mark=' '
 		[[ $name == "$selected" ]] && mark='*'
-		printf '%s %-16s %-8s %-16s %s\n' "$mark" "$name" "$state" "${ip%% *}" "$ssh"
+		printf '%s %-16s %-8s %-16s %s\n' "$mark" "$name" "$state" "${ip%% *}" "$(ssh_dests "$name")"
 		while IFS=$'\t' read -r dev path; do
 			printf '    mount %s\n' "$path"
 		done < <(box_devices "$name" m)
