@@ -26,7 +26,7 @@ incus config set core.https_address 192.168.100.1:8443
 ### 2. Create the lab project
 
 ```sh
-incus project create ibx-lab -c restricted=true -c features.images=false
+incus project create ibx-lab -c restricted=true -c restricted.containers.nesting=allow -c features.images=false
 incus profile device add default root disk path=/ pool=default --project ibx-lab
 incus profile device add default eth0 nic network=incusbr0 name=eth0 --project ibx-lab
 ```
@@ -37,7 +37,15 @@ A restricted project must have its own profiles, and a new profile is empty. The
 
 - attach disks that are not backed by a storage pool (no host paths)
 - use proxy, GPU or unix-char/unix-block devices
-- run privileged or nested
+- run privileged
+
+`restricted.containers.nesting=allow` lifts one of those defaults: containers may set `security.nesting=true`, so agents can run incus, Docker or Podman inside them. This stays inside the fence because the containers are still unprivileged.
+
+For an existing lab project, run:
+
+```sh
+incus project set ibx-lab restricted.containers.nesting=allow
+```
 
 The [incus project docs](https://linuxcontainers.org/incus/docs/main/reference/projects/) list all `restricted.*` keys.
 
@@ -82,12 +90,32 @@ incus project set ibx-lab restricted=false                              # Certif
 incus delete -f fence-test
 ```
 
+## Docker in a lab container
+
+Docker needs nesting, so create the container with it:
+
+```sh
+incus launch images:fedora/45 dock -c security.nesting=true
+```
+
+For an existing container, run `incus config set <name> security.nesting=true` and restart it.
+
+Inside the container, make Docker use nftables before starting it:
+
+```sh
+mkdir -p /etc/docker
+echo '{"firewall-backend": "nftables"}' > /etc/docker/daemon.json
+```
+
+Without this, Docker uses legacy iptables, which needs the `ip_tables` kernel module. A container cannot load kernel modules, so Docker fails to start with `Module ip_tables not found`. nftables needs no extra module: the host has it loaded already, and each container gets its own rules.
+
 ## Limits
 
 Do not loosen the lab project with these keys. Each one gives the agent a way out of the fence:
 
 - `restricted.devices.proxy=allow`: a proxy device can connect to host unix sockets, including the incus socket itself, which gives host root.
 - `restricted.devices.disk=allow` without `restricted.devices.disk.paths`: any host path can be mounted.
+- `restricted.containers.privilege=allow`: root in a privileged container is root on the host, and with nesting allowed it is even easier to break out.
 
 `test/smoke.sh` needs host-path mounts and proxy devices, so it cannot run from the lab project.
 
