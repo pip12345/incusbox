@@ -2,9 +2,15 @@
 
 Disposable incus boxes for coding agents. One bash script, run on the host.
 
-- Inside a box you exist as yourself (same name, uid, gid, home path) with passwordless sudo.
-- Agent state (logins, sessions, harness installs) lives on the host in `~/.local/share/ibx/state` and is shared by all boxes.
-- `ibx nuke` gives a box a fresh OS. State and mounts survive.
+## Features
+
+- Your user in the box has the same name, uid, gid and home path as on the host, with passwordless sudo.
+- Agent logins, sessions and installs live on the host and are shared by all boxes.
+- `ibx mount ~/code/foo` shares that host directory with the box, where it also appears as `~/code/foo`. Paths in agent sessions, logs and error messages match on both sides.
+- `ibx nuke` gives a box a fresh OS. State, mounts and forwards survive.
+- `ibx forward 5173` makes port 5173 in the box reachable at `localhost:5173` on the host.
+- `ibx ssh user@host` logs in on the host and lets the box use that login until you press Ctrl-C. Your keys stay on the host.
+- A bare `ibx` opens an fzf picker over the box's mounts.
 
 ## Install
 
@@ -27,12 +33,12 @@ GPU passthrough (`IBX_GPU=nvidia`, the default) needs `nvidia-container-toolkit`
 ```sh
 ibx create work
 ibx set work                        # all other commands use this box
-cd ~/code/foo && ibx mount          # share the current directory
-ibx exec -- opencode                # run an agent (or anything) here
+ibx mount ~/code/foo                # share a dir (--ro: read-only, no path: $PWD)
+cd ~/code/foo && ibx exec -- opencode   # run an agent (or anything) in a mounted dir
 ibx shell                           # login shell, in $PWD if it is mounted
 ibx                                 # pick a mount: enter = shell there, ctrl-d = unmount
 ibx forward 5173                    # localhost:5173 on the host reaches the box
-ibx ssh git@github.com              # log in on the host, share that login until Ctrl-C
+ibx ssh user@host                   # log in on the host, share that login until Ctrl-C
 ibx nuke                            # fresh OS, keeps state, mounts and forwards
 ```
 
