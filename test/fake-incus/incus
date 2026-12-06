@@ -37,7 +37,7 @@ case "$1 ${2:-}" in
 		if [[ -f $st/dev/$dev.pid ]]; then
 			sudo pkill -P "$(cat "$st/dev/$dev.pid")" 2>/dev/null || true
 			sudo kill "$(cat "$st/dev/$dev.pid")" 2>/dev/null || true
-			sudo rm -f "$(awk '/^listen:/ {sub(/^listen: unix:/, ""); print}' "$st/dev/$dev")"
+			# Real incus leaves the listen socket file behind. ibx must clean it up.
 			rm -f "$st/dev/$dev.pid"
 		fi
 		rm -f "$st/dev/$dev"

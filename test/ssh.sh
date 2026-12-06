@@ -62,6 +62,7 @@ kill -TERM "$IBX_PID"; wait "$IBX_PID" 2>/dev/null
 sleep 1
 check "session ended with the share" bash -c "! kill -0 $sess 2>/dev/null"
 check "box config removed" test ! -e "$conf"
+check "box socket file removed" test ! -e "/run/ibx-ssh-$id.sock"
 check "device removed" test ! -e "$T/state/dev/ssh-$id"
 check "owner key removed" test ! -e "$T/state/keys/user.ibx.ssh-$id"
 check "no master left" bash -c "! pgrep -f '[s]sh -M -S /tmp/ibxrt' >/dev/null"

@@ -402,8 +402,10 @@ remove_ssh_share() {
 	local name=$1 id=$2
 	if has_device "$name" "ssh-$id"; then inc config device remove "$name" "ssh-$id" >/dev/null; fi
 	unset_key "$name" "user.ibx.ssh-$id"
+	# incus leaves the proxy's socket file behind when the device is removed,
+	# which would block sharing the same destination again.
 	if [[ $(box_status "$name") == RUNNING ]]; then
-		inc exec "$name" -- rm -f "$(ssh_box_conf "$id")" </dev/null
+		inc exec "$name" -- rm -f "$(ssh_box_conf "$id")" "$(ssh_box_sock "$id")" </dev/null
 	fi
 }
 
