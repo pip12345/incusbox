@@ -65,10 +65,19 @@ sed -i 's/^IBX_GPU=.*/IBX_GPU=none/' "$home/.config/ibx/config"
 echo "== create"
 as_user "ibx create $box"
 as_user "mkdir -p ~/code/foo ~/elsewhere"
-as_user "ibx mount $box ~/code/foo"
+
+echo "== select"
+rm -f "$home/.local/state/ibx/selected"
+if out=$(as_user "cd ~/code/foo && ibx open" 2>&1); then bad "no selection refused"; else ok "no selection refused"; fi
+check "no-selection error hints ibx set" grep -q "ibx set NAME" <<<"$out"
+if as_user "ibx set nosuchbox" >/dev/null 2>&1; then bad "set unknown box refused"; else ok "set unknown box refused"; fi
+as_user "ibx set $box"
+check "set shows selection" test "$(as_user "ibx set")" = "$box"
+# Mount via the selection (one argument = PATH).
+as_user "ibx mount ~/code/foo"
 
 echo "== open in mounted dir"
-out=$(as_user "cd ~/code/foo && ibx open $box bash -c 'id -u; pwd; echo \$CLAUDE_CONFIG_DIR; touch made-in-box; echo state1 > ~/.claude/marker; sudo -n true && echo SUDO_OK; stat -c %u ~ ~/.config ~/.local/share ~/code; git --version'" 2>&1)
+out=$(as_user "cd ~/code/foo && ibx open $box -- bash -c 'id -u; pwd; echo \$CLAUDE_CONFIG_DIR; touch made-in-box; echo state1 > ~/.claude/marker; sudo -n true && echo SUDO_OK; stat -c %u ~ ~/.config ~/.local/share ~/code; git --version'" 2>&1)
 echo "$out"
 check "runs as test uid" grep -qx "$uid" <<<"$out"
 check "cwd is mounted dir" grep -qx "$home/code/foo" <<<"$out"
@@ -80,7 +89,7 @@ check "file made in box is owned by user on host" test "$(stat -c %u "$home/code
 check "persisted file landed in state dir" test "$(cat "$home/.local/share/ibx/state/.claude/marker")" = state1
 
 echo "== agents installed"
-agents_cmd="cd ~/code/foo && ibx open $box bash -c 'opencode --version && echo OPENCODE_OK; pi --version && echo PI_OK; claude --version && echo CLAUDE_OK; ls ~/.local/share/claude/versions | wc -l; ls ~/.pi/agent/install/releases | wc -l'"
+agents_cmd="cd ~/code/foo && ibx open -- bash -c 'opencode --version && echo OPENCODE_OK; pi --version && echo PI_OK; claude --version && echo CLAUDE_OK; ls ~/.local/share/claude/versions | wc -l; ls ~/.pi/agent/install/releases | wc -l'"
 out=$(as_user "$agents_cmd" 2>&1)
 echo "$out"
 for a in OPENCODE PI CLAUDE; do check "$a runs after create" grep -qx "${a}_OK" <<<"$out"; done
@@ -88,7 +97,7 @@ installs_before=$(tail -n 2 <<<"$out")
 check "launchers dir is not persisted" test ! -e "$home/.local/share/ibx/state/.local/bin"
 
 echo "== open outside mounts"
-if out=$(as_user "cd ~/elsewhere && ibx open $box true" 2>&1); then bad "open outside mounts refused"; else ok "open outside mounts refused"; fi
+if out=$(as_user "cd ~/elsewhere && ibx open $box -- true" 2>&1); then bad "open outside mounts refused"; else ok "open outside mounts refused"; fi
 check "refusal hints ibx mount" grep -q "ibx mount $box" <<<"$out"
 
 echo "== shell falls back to home"
@@ -98,7 +107,7 @@ check "shell outside mounts lands in home" grep -qx "$home" <<<"$out"
 echo "== list"
 out=$(as_user "ibx list" 2>&1)
 echo "$out"
-check "list shows box" grep -q "^$box " <<<"$out"
+check "list marks selected box" grep -q "^\* $box " <<<"$out"
 check "list shows mount" grep -q "mount $home/code/foo" <<<"$out"
 
 echo "== ssh share"
@@ -110,8 +119,8 @@ check "no ssh owner key left" test -z "$(incus --project "$project" config get "
 as_user "pkill -u $user ssh-agent || true"
 
 echo "== nuke"
-as_user "ibx nuke -y $box"
-out=$(as_user "cd ~/code/foo && ibx open $box bash -c 'cat ~/.claude/marker; ls made-in-box; id -un'" 2>&1)
+as_user "ibx nuke -y"
+out=$(as_user "cd ~/code/foo && ibx open $box -- bash -c 'cat ~/.claude/marker; ls made-in-box; id -un'" 2>&1)
 echo "$out"
 check "persisted state survives nuke" grep -qx state1 <<<"$out"
 check "mount survives nuke" grep -qx made-in-box <<<"$out"
@@ -122,13 +131,14 @@ for a in OPENCODE PI CLAUDE; do check "$a runs after nuke" grep -qx "${a}_OK" <<
 check "nuke relinked agents without reinstalling" test "$(tail -n 2 <<<"$out")" = "$installs_before"
 
 echo "== unmount"
-as_user "ibx unmount $box ~/code/foo"
+as_user "ibx unmount ~/code/foo"
 out=$(as_user "ibx list" 2>&1)
 check "mount gone from list" bash -c "! grep -q 'mount ' <<<'$out'"
 
 echo "== rm"
-as_user "ibx rm -y $box"
+as_user "ibx rm -y"
 check "box deleted" bash -c "! incus --project $project info $box >/dev/null 2>&1"
+if as_user "ibx set" >/dev/null 2>&1; then bad "rm clears selection"; else ok "rm clears selection"; fi
 check "state kept after rm" test -f "$home/.local/share/ibx/state/.claude/marker"
 
 echo
