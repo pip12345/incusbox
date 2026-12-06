@@ -298,9 +298,31 @@ provision() {
 # owners are fixed after every start.
 ensure_running() {
 	[[ $(box_status "$1") == RUNNING ]] && return 0
+	check_mounts_exist "$1"
 	info "Starting $1"
 	inc start "$1"
 	fix_owners "$1"
+}
+
+# Prints the box's user mounts whose host dir is gone (moved or deleted), one
+# per line. A running box keeps the mount, which follows a moved dir, but
+# incus refuses to start a box while one of its mount sources is missing.
+missing_mounts() {
+	local path
+	while IFS=$'\t' read -r _ path _; do
+		if [[ ! -e $path ]]; then printf '%s\n' "$path"; fi
+	done < <(box_devices "$1" m)
+}
+
+# Run before starting a box, so you get the fix instead of incus's
+# "Missing source path" error.
+check_mounts_exist() {
+	local missing
+	missing=$(missing_mounts "$1")
+	[[ -z $missing ]] && return 0
+	die "$1 cannot start because these mounts are gone on the host:
+  ${missing//$'\n'/$'\n'  }
+Remove them with: ibx unmount PATH"
 }
 
 gpu_host_ready() { [[ $IBX_GPU != nvidia ]] || command -v nvidia-container-cli >/dev/null; }
@@ -516,6 +538,7 @@ cmd_nuke() {
 	use_box
 	local name=$BOX
 	check_gpu_host
+	check_mounts_exist "$name"
 	confirm "$yes" "Wipe the OS of $name? Persisted dirs and mounts are kept."
 	if [[ $(box_status "$name") == RUNNING ]]; then inc stop "$name"; fi
 	info "Rebuilding $name from $IBX_IMAGE"
@@ -769,6 +792,7 @@ cmd_list() {
 		while IFS=$'\t' read -r dev path ro; do
 			suffix=''
 			if [[ $ro == true ]]; then suffix='  (read-only)'; fi
+			if [[ ! -e $path ]]; then suffix+='  (missing on host)'; fi
 			printf '    %-9s %s%s\n' "$label" "$(tilde "$path")" "$suffix"
 			label=''
 		done < <(box_devices "$name" m)
@@ -790,6 +814,7 @@ cmd_pick() {
 		while IFS=$'\t' read -r dev path ro; do
 			suffix=''
 			if [[ $ro == true ]]; then suffix='  (read-only)'; fi
+			if [[ ! -e $path ]]; then suffix+='  (missing on host)'; fi
 			lines+=("$path"$'\t'"$(tilde "$path")$suffix")
 		done < <(box_devices "$BOX" m)
 		if ((${#lines[@]} == 0)); then

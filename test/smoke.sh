@@ -37,7 +37,7 @@ as_user() {
 }
 
 echo "== setup"
-rm -rf "$home/ibx-test-bin" "$home/.config/ibx" "$home/.local/share/ibx" "$home/code" "$home/elsewhere"
+rm -rf "$home/ibx-test-bin" "$home/.config/ibx" "$home/.local/share/ibx" "$home/code" "$home/elsewhere" "$home/moveme" "$home/moved"
 chown "$user:" "$home"
 install -d -o "$user" "$home/ibx-test-bin"
 install -o "$user" -m 0755 "$here/../ibx" "$here/incus" "$home/ibx-test-bin/"
@@ -157,6 +157,14 @@ as_user "ibx unforward 18080"
 out=$(as_user "ibx list" 2>&1)
 check "mount gone from list" bash -c "! grep -q 'mounts' <<<'$out'"
 check "forward gone from list" bash -c "! grep -q 'forwards' <<<'$out'"
+
+echo "== mount moved away on host"
+as_user "mkdir -p ~/moveme && ibx mount ~/moveme && ibx stop && mv ~/moveme ~/moved"
+out=$(as_user "ibx list" 2>&1)
+check "list marks missing mount" grep -q " ~/moveme  (missing on host)$" <<<"$out"
+if out=$(as_user "ibx shell </dev/null" 2>&1); then bad "start with missing mount refused"; else check "start with missing mount refused" grep -q "ibx unmount PATH" <<<"$out"; fi
+as_user "ibx unmount ~/moveme"
+check "box starts after unmounting the missing mount" as_user "ibx shell </dev/null >/dev/null"
 
 echo "== rm"
 as_user "ibx rm -y"
