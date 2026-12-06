@@ -77,7 +77,7 @@ check "set shows selection" test "$(as_user "ibx set")" = "$box"
 as_user "ibx mount ~/code/foo"
 
 echo "== open in mounted dir"
-out=$(as_user "cd ~/code/foo && ibx open $box -- bash -c 'id -u; pwd; echo \$CLAUDE_CONFIG_DIR; touch made-in-box; echo state1 > ~/.claude/marker; sudo -n true && echo SUDO_OK; stat -c %u ~ ~/.config ~/.local/share ~/code; git --version'" 2>&1)
+out=$(as_user "cd ~/code/foo && ibx exec -- bash -c 'id -u; pwd; echo \$CLAUDE_CONFIG_DIR; touch made-in-box; echo state1 > ~/.claude/marker; sudo -n true && echo SUDO_OK; stat -c %u ~ ~/.config ~/.local/share ~/code; git --version'" 2>&1)
 echo "$out"
 check "runs as test uid" grep -qx "$uid" <<<"$out"
 check "cwd is mounted dir" grep -qx "$home/code/foo" <<<"$out"
@@ -88,20 +88,28 @@ check "setup.sh installed git" grep -q '^git version' <<<"$out"
 check "file made in box is owned by user on host" test "$(stat -c %u "$home/code/foo/made-in-box")" = "$uid"
 check "persisted file landed in state dir" test "$(cat "$home/.local/share/ibx/state/.claude/marker")" = state1
 
+echo "== open runs IBX_CMD only"
+sed -i 's/^IBX_CMD=.*/IBX_CMD=(echo OPEN_OK)/' "$home/.config/ibx/config"
+out=$(as_user "cd ~/code/foo && ibx open" 2>&1)
+check "open runs IBX_CMD" grep -qx OPEN_OK <<<"$out"
+sed -i 's/^IBX_CMD=.*/IBX_CMD=(opencode)/' "$home/.config/ibx/config"
+if as_user "cd ~/code/foo && ibx open bash" >/dev/null 2>&1; then bad "open rejects arguments"; else ok "open rejects arguments"; fi
+if as_user "cd ~/code/foo && ibx exec bash" >/dev/null 2>&1; then bad "exec requires --"; else ok "exec requires --"; fi
+
 echo "== agents installed"
-agents_cmd="cd ~/code/foo && ibx open -- bash -c 'opencode --version && echo OPENCODE_OK; pi --version && echo PI_OK; claude --version && echo CLAUDE_OK; ls ~/.local/share/claude/versions | wc -l; ls ~/.pi/agent/install/releases | wc -l'"
+agents_cmd="cd ~/code/foo && ibx exec -- bash -c 'opencode --version && echo OPENCODE_OK; pi --version && echo PI_OK; claude --version && echo CLAUDE_OK; ls ~/.local/share/claude/versions | wc -l; ls ~/.pi/agent/install/releases | wc -l'"
 out=$(as_user "$agents_cmd" 2>&1)
 echo "$out"
 for a in OPENCODE PI CLAUDE; do check "$a runs after create" grep -qx "${a}_OK" <<<"$out"; done
 installs_before=$(tail -n 2 <<<"$out")
 check "launchers dir is not persisted" test ! -e "$home/.local/share/ibx/state/.local/bin"
 
-echo "== open outside mounts"
-if out=$(as_user "cd ~/elsewhere && ibx open $box -- true" 2>&1); then bad "open outside mounts refused"; else ok "open outside mounts refused"; fi
-check "refusal hints ibx mount" grep -q "ibx mount $box" <<<"$out"
+echo "== exec outside mounts"
+if out=$(as_user "cd ~/elsewhere && ibx exec -- true" 2>&1); then bad "exec outside mounts refused"; else ok "exec outside mounts refused"; fi
+check "refusal hints ibx mount" grep -q "ibx mount $home/elsewhere" <<<"$out"
 
 echo "== shell falls back to home"
-out=$(as_user "cd ~/elsewhere && ibx shell $box </dev/null; cd ~/elsewhere && echo pwd | ibx shell $box" 2>&1)
+out=$(as_user "cd ~/elsewhere && ibx shell </dev/null; cd ~/elsewhere && echo pwd | ibx shell" 2>&1)
 check "shell outside mounts lands in home" grep -qx "$home" <<<"$out"
 
 echo "== list"
@@ -112,7 +120,7 @@ check "list shows mount" grep -q "mount $home/code/foo" <<<"$out"
 
 echo "== ssh share"
 as_user "rm -f ~/agent.sock; ssh-agent -a ~/agent.sock >/dev/null"
-out=$(as_user "SSH_AUTH_SOCK=~/agent.sock timeout 20 ibx ssh $box" 2>&1) || true
+out=$(as_user "SSH_AUTH_SOCK=~/agent.sock timeout 20 ibx ssh" 2>&1) || true
 echo "$out"
 check "no ssh device left after ibx ssh exits" bash -c "! incus --project $project config device show $box | grep -q '^ibx-ssh-agent:'"
 check "no ssh owner key left" test -z "$(incus --project "$project" config get "$box" user.ibx.ssh-owner)"
@@ -120,7 +128,7 @@ as_user "pkill -u $user ssh-agent || true"
 
 echo "== nuke"
 as_user "ibx nuke -y"
-out=$(as_user "cd ~/code/foo && ibx open $box -- bash -c 'cat ~/.claude/marker; ls made-in-box; id -un'" 2>&1)
+out=$(as_user "cd ~/code/foo && ibx exec -- bash -c 'cat ~/.claude/marker; ls made-in-box; id -un'" 2>&1)
 echo "$out"
 check "persisted state survives nuke" grep -qx state1 <<<"$out"
 check "mount survives nuke" grep -qx made-in-box <<<"$out"

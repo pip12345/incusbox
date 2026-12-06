@@ -23,15 +23,16 @@ GPU passthrough (`IBX_GPU=nvidia`, the default) needs `nvidia-container-toolkit`
 
 ```sh
 ibx create work
-ibx set work                        # commands now default to "work"
+ibx set work                        # all other commands use this box
 ibx mount ~/code/foo
 cd ~/code/foo && ibx open           # runs IBX_CMD (opencode) here
-ibx open -- bash                    # or another command
+ibx exec -- git status              # run any command here
+ibx shell                           # login shell
 ibx ssh                             # share your SSH agent until Ctrl-C
 ibx nuke                            # fresh OS, keeps state and mounts
 ```
 
-Every box command also takes an explicit box name, for example `ibx open other`. Run `ibx help` for all commands.
+Run `ibx help` for all commands.
 
 ## Testing
 

@@ -36,21 +36,21 @@ usage() {
 ibx: disposable incus boxes for coding agents
 
 Usage:
-  ibx init                       Set up project, config and state dir (once)
-  ibx create NAME                Create a box
-  ibx set [NAME]                 Select the box used when NAME is omitted
-                                 (no NAME: show the selection)
-  ibx nuke [-y] [NAME]           Fresh OS; state and mounts survive
-  ibx mount [NAME] PATH [--ro]   Share a host path at the same path inside
-  ibx unmount [NAME] PATH        Stop sharing a path
-  ibx open [NAME] [-- CMD...]    Run CMD (default IBX_CMD) as you in $PWD
-  ibx shell [NAME]               Login shell as you
-  ibx ssh [NAME]                 Share your SSH agent until Ctrl-C
-  ibx list                       Boxes, IPs, mounts, SSH shares (* = selected)
-  ibx stop [NAME]                Stop a box
-  ibx rm [-y] [NAME]             Delete a box (shared state is kept)
+  ibx init                Set up project, config and state dir (once)
+  ibx create NAME         Create a box
+  ibx set [NAME]          Select the box the other commands use (no NAME: show it)
+  ibx list                Boxes, IPs, mounts, SSH shares (* = selected)
 
-NAME defaults to the selected box.
+On the selected box:
+  ibx open                Run IBX_CMD as you in $PWD
+  ibx exec -- CMD...      Run CMD as you in $PWD
+  ibx shell               Login shell as you
+  ibx mount PATH [--ro]   Share a host path at the same path inside
+  ibx unmount PATH        Stop sharing a path
+  ibx ssh                 Share your SSH agent until Ctrl-C
+  ibx nuke [-y]           Fresh OS; state and mounts survive
+  ibx stop                Stop the box
+  ibx rm [-y]             Delete the box (shared state is kept)
 
 Config: ~/.config/ibx/config and ~/.config/ibx/setup.sh
 State:  ~/.local/share/ibx/state
@@ -161,10 +161,10 @@ require_box() {
 
 selected_box() { [[ -f $SELECTED_FILE ]] && cat "$SELECTED_FILE"; }
 
-# Sets BOX to NAME, or to the selected box when NAME is empty, and checks it.
+# Sets BOX to the selected box and checks it exists.
 use_box() {
-	BOX=${1:-$(selected_box || true)}
-	[[ -n $BOX ]] || die "no box given and none selected. Run: ibx set NAME"
+	BOX=$(selected_box || true)
+	[[ -n $BOX ]] || die "no box selected. Run: ibx set NAME"
 	require_box "$BOX"
 }
 
@@ -416,14 +416,14 @@ cmd_create() {
 	inc start "$name"
 	provision "$name"
 	SETUP_BOX=
-	info "Box $name is ready. Next: ibx set $name, ibx mount <path>, ibx open"
+	info "Box $name is ready. Next: ibx set $name"
 }
 
 cmd_nuke() {
 	local yes=0
 	[[ ${1:-} == -y ]] && { yes=1; shift; }
-	(($# <= 1)) || die "usage: ibx nuke [-y] [NAME]"
-	use_box "${1:-}"
+	(($# == 0)) || die "usage: ibx nuke [-y]"
+	use_box
 	local name=$BOX
 	check_gpu_host
 	confirm "$yes" "Wipe the OS of $name? Persisted dirs and mounts are kept."
@@ -448,13 +448,10 @@ cmd_mount() {
 		esac
 		shift
 	done
-	case ${#args[@]} in
-	1) use_box "" ;;
-	2) use_box "${args[0]}" ;;
-	*) die "usage: ibx mount [NAME] PATH [--ro]" ;;
-	esac
+	((${#args[@]} == 1)) || die "usage: ibx mount PATH [--ro]"
+	use_box
 	local name=$BOX path dev
-	path=$(realpath -e -- "${args[-1]}") || die "no such path: ${args[-1]}"
+	path=$(realpath -e -- "${args[0]}") || die "no such path: ${args[0]}"
 	# Mounting home (or above) would hide the box's home and persisted dirs.
 	[[ $HOME == "$path" || $HOME == "$path"/* ]] && die "cannot mount $path: it contains your home dir"
 	dev=$(dev_name m "$path")
@@ -467,13 +464,10 @@ cmd_mount() {
 }
 
 cmd_unmount() {
-	case $# in
-	1) use_box "" ;;
-	2) use_box "$1" ;;
-	*) die "usage: ibx unmount [NAME] PATH" ;;
-	esac
+	(($# == 1)) || die "usage: ibx unmount PATH"
+	use_box
 	local name=$BOX path dev
-	path=$(realpath -m -- "${!#}")
+	path=$(realpath -m -- "$1")
 	dev=$(dev_name m "$path")
 	has_device "$name" "$dev" || die "$path is not mounted in $name"
 	inc config device remove "$name" "$dev" >/dev/null
@@ -504,32 +498,29 @@ run_as_user() {
 		su -l -w TERM,COLORTERM "$USER_NAME" -c "cd $(printf '%q' "$dir") && exec $cmd"
 }
 
-# CMD goes after "--" so it cannot be mistaken for a box name.
-cmd_open() {
-	local name=
-	if (($#)) && [[ $1 != -- ]]; then
-		name=$1
-		shift
-	fi
-	if (($#)); then
-		[[ $1 == -- ]] || die "usage: ibx open [NAME] [-- CMD...]"
-		shift
-	fi
-	use_box "$name"
-	name=$BOX
+# Runs a command as you in $PWD, which must be mounted in the selected box.
+run_in_workdir() {
+	use_box
 	local dir
-	dir=$(mounted_workdir "$name") || die "$(pwd -P) is not mounted in $name. Run: ibx mount $name $(pwd -P)"
-	ensure_running "$name"
-	if (($#)); then
-		run_as_user "$name" "$dir" "$@"
-	else
-		run_as_user "$name" "$dir" "${IBX_CMD[@]}"
-	fi
+	dir=$(mounted_workdir "$BOX") || die "$(pwd -P) is not mounted in $BOX. Run: ibx mount $(pwd -P)"
+	ensure_running "$BOX"
+	run_as_user "$BOX" "$dir" "$@"
+}
+
+cmd_open() {
+	(($# == 0)) || die "usage: ibx open (runs IBX_CMD; use ibx exec -- CMD for other commands)"
+	run_in_workdir "${IBX_CMD[@]}"
+}
+
+cmd_exec() {
+	[[ ${1:-} == -- && $# -ge 2 ]] || die "usage: ibx exec -- CMD..."
+	shift
+	run_in_workdir "$@"
 }
 
 cmd_shell() {
-	(($# <= 1)) || die "usage: ibx shell [NAME]"
-	use_box "${1:-}"
+	(($# == 0)) || die "usage: ibx shell"
+	use_box
 	local name=$BOX dir
 	dir=$(mounted_workdir "$name") || dir=$HOME
 	ensure_running "$name"
@@ -537,9 +528,9 @@ cmd_shell() {
 }
 
 cmd_ssh() {
-	(($# <= 1)) || die "usage: ibx ssh [NAME]"
+	(($# == 0)) || die "usage: ibx ssh"
 	[[ -n ${SSH_AUTH_SOCK:-} && -S $SSH_AUTH_SOCK ]] || die "no SSH agent on this host (SSH_AUTH_SOCK is not a socket)"
-	use_box "${1:-}"
+	use_box
 	local name=$BOX
 	has_device "$name" "$SSH_DEVICE" && die "SSH is already shared with $name by another ibx ssh"
 	ensure_running "$name"
@@ -589,16 +580,16 @@ cmd_list() {
 }
 
 cmd_stop() {
-	(($# <= 1)) || die "usage: ibx stop [NAME]"
-	use_box "${1:-}"
+	(($# == 0)) || die "usage: ibx stop"
+	use_box
 	inc stop "$BOX"
 }
 
 cmd_rm() {
 	local yes=0
 	[[ ${1:-} == -y ]] && { yes=1; shift; }
-	(($# <= 1)) || die "usage: ibx rm [-y] [NAME]"
-	use_box "${1:-}"
+	(($# == 0)) || die "usage: ibx rm [-y]"
+	use_box
 	confirm "$yes" "Delete box $BOX? Shared state in $STATE_DIR is kept."
 	inc delete --force "$BOX"
 	if [[ $(selected_box || true) == "$BOX" ]]; then rm -f "$SELECTED_FILE"; fi
@@ -627,7 +618,7 @@ main() {
 	esac
 	load_config
 	case $cmd in
-	create | set | nuke | mount | unmount | open | shell | ssh | list | stop | rm) "cmd_$cmd" "$@" ;;
+	create | set | list | open | exec | shell | mount | unmount | ssh | nuke | stop | rm) "cmd_$cmd" "$@" ;;
 	*) die "unknown command: $cmd (see ibx help)" ;;
 	esac
 }

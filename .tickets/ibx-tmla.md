@@ -19,3 +19,7 @@ ibx set NAME stores the selected box in ~/.local/state/ibx/selected. ibx set wit
 **2026-12-06T00:00:08Z**
 
 Verified by smoke test (40/40): no-selection error, set unknown box refused, set/show, mount/open/nuke/unmount/rm via selection, list marker, rm clears selection.
+
+**2026-12-06T00:04:07Z**
+
+Simplified: box commands no longer take a NAME at all; they always use the selected box. Only create NAME and set NAME take a name. open takes no arguments and runs IBX_CMD; ibx exec -- CMD... runs anything else (same mounted-cwd rule). Smoke test 43/43.
