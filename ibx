@@ -571,8 +571,15 @@ run_as_user() {
 	cmd=$(printf '%q ' "$@")
 	local env=(--env "TERM=${TERM:-xterm-256color}")
 	[[ -n ${COLORTERM:-} ]] && env+=(--env "COLORTERM=$COLORTERM")
+	# su starts the command in a new session with no controlling terminal,
+	# so the kernel never sends it SIGWINCH and TUIs miss resizes. --pty
+	# gives it a terminal of its own that su keeps sized. Use it only when
+	# incus exec is interactive too (stdin and stdout are terminals):
+	# with pipes, --pty would echo input and turn \n into \r\n.
+	local pty=()
+	[[ -t 0 && -t 1 ]] && pty=(--pty)
 	exec incus --project "$IBX_PROJECT" exec "$name" "${env[@]}" -- \
-		su -l -w TERM,COLORTERM "$USER_NAME" -c "cd $(printf '%q' "$dir") && exec $cmd"
+		su "${pty[@]}" -l -w TERM,COLORTERM "$USER_NAME" -c "cd $(printf '%q' "$dir") && exec $cmd"
 }
 
 # Runs a command as you in $PWD, which must be mounted in the selected box.
