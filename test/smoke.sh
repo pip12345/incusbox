@@ -76,6 +76,16 @@ check "set shows selection" test "$(as_user "ibx set")" = "$box"
 # Mount via the selection. No PATH mounts $PWD.
 as_user "cd ~/code/foo && ibx mount"
 
+echo "== overlapping mounts"
+as_user "mkdir -p ~/code/foo/sub ~/.claude"
+refused_overlap() { # refused_overlap NAME PATH
+	local out
+	if out=$(as_user "ibx mount $2" 2>&1); then bad "$1"; else check "$1" grep -q overlaps <<<"$out"; fi
+}
+refused_overlap "mount inside a mount refused" "$home/code/foo/sub"
+refused_overlap "mount around a mount refused" "$home/code"
+refused_overlap "mount over a persisted dir refused" "$home/.claude"
+
 echo "== exec in mounted dir"
 out=$(as_user "cd ~/code/foo && ibx exec -- bash -c 'id -u; pwd; echo \$CLAUDE_CONFIG_DIR; touch made-in-box; echo state1 > ~/.claude/marker; sudo -n true && echo SUDO_OK; stat -c %u ~ ~/.config ~/.local/share ~/code; git --version'" 2>&1)
 echo "$out"

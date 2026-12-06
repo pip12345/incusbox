@@ -541,11 +541,28 @@ cmd_mount() {
 	[[ $HOME == "$path" || $HOME == "$path"/* ]] && die "cannot mount $path: it contains your home dir"
 	dev=$(dev_name m "$path")
 	has_device "$name" "$dev" && die "$path is already mounted in $name"
+	check_no_overlap "$name" "$path"
 	local opts=(source="$path" path="$path" shift=true)
 	((ro)) && opts+=(readonly=true)
 	inc config device add "$name" "$dev" disk "${opts[@]}" >/dev/null
 	if [[ $(box_status "$name") == RUNNING ]]; then fix_owners "$name"; fi
 	info "Mounted $path in $name$( ((ro)) && echo ' (read-only)')"
+}
+
+# Mounts (user mounts and persisted dirs) may not overlap. A new mount above an
+# existing one hides it, and removing a mount also removes every mount inside
+# it. Either way incus still lists the inner mount, but the box no longer has
+# it. A mount inside another one adds nothing, since the outer mount already
+# shows its files.
+check_no_overlap() {
+	local name=$1 path=$2 kind other
+	for kind in m p; do
+		while IFS=$'\t' read -r _ other _; do
+			if [[ $path == "$other" || $path == "$other"/* || $other == "$path"/* ]]; then
+				die "cannot mount $path: it overlaps $other, which is already mounted in $name"
+			fi
+		done < <(box_devices "$name" "$kind")
+	done
 }
 
 cmd_unmount() {
@@ -562,9 +579,11 @@ unmount_path() {
 	inc config device remove "$name" "$dev" >/dev/null
 	# incus leaves the empty mountpoint behind, root-owned with mode 000, so
 	# the path shows up as "permission denied" in the box. rmdir only removes
-	# it if it is empty, so it can never delete real files.
+	# it if it is empty, so it can never delete real files. </dev/null keeps
+	# incus exec from using a terminal, which would send rmdir's stderr to
+	# stdout and past the 2>/dev/null.
 	if [[ $(box_status "$name") == RUNNING ]]; then
-		inc exec "$name" -- rmdir -- "$path" 2>/dev/null || true
+		inc exec "$name" -- rmdir -- "$path" </dev/null 2>/dev/null || true
 	fi
 	info "Unmounted $path from $name"
 }
