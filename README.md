@@ -52,4 +52,6 @@ Agents in boxes share one incus client certificate. To let them manage container
 
 `test/smoke.sh` runs an end-to-end test against real incus from inside a container whose incus client is trusted by the host. See the comments in `test/smoke.sh` and `test/incus`.
 
+`test/nested.sh` runs that smoke test without touching your boxes: it sets up a container with its own incus inside and runs the test there. It needs a project that allows nesting, such as the lab project from [docs/lab.md](docs/lab.md), so it works from inside a box.
+
 `test/ssh.sh` tests `ibx ssh` without incus, using a fake incus and a local sshd. Run it inside a disposable box. See its header for what it touches.

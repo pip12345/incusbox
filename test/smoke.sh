@@ -5,6 +5,10 @@
 #
 # Run as root in the dev container. It acts as an unprivileged test user,
 # creates a box, exercises every command, and deletes the box at the end.
+# test/nested.sh sets up such a container with its own incus and runs this.
+#
+# Needs sshd (openssh-server): the ssh share test logs in to a local sshd on
+# 127.0.0.1:2222.
 #
 # Env:
 #   IBX_TEST_USER         test user (default tester), must have incus client config
@@ -37,6 +41,11 @@ as_user() {
 }
 
 echo "== setup"
+# Leftovers from an aborted run would make create and the ssh test fail.
+incus --project "$project" delete -f "$box" "${box}gpu" >/dev/null 2>&1 || true
+sshd_dir=/run/ibx-smoke-sshd
+if [[ -f $sshd_dir/pid ]]; then kill "$(cat "$sshd_dir/pid")" 2>/dev/null || true; fi
+rm -rf "$sshd_dir" /etc/ssh/ssh_config.d/90-ibxtest.conf
 rm -rf "$home/ibx-test-bin" "$home/.config/ibx" "$home/.local/share/ibx" "$home/code" "$home/elsewhere" "$home/moveme" "$home/moved"
 chown "$user:" "$home"
 install -d -o "$user" "$home/ibx-test-bin"
@@ -130,12 +139,41 @@ check "list shows forward" grep -q "forwards *18080$" <<<"$out"
 if as_user "ibx forward 18080" >/dev/null 2>&1; then bad "forward twice refused"; else ok "forward twice refused"; fi
 
 echo "== ssh share"
-as_user "rm -f ~/agent.sock; ssh-agent -a ~/agent.sock >/dev/null"
-out=$(as_user "SSH_AUTH_SOCK=~/agent.sock timeout 20 ibx ssh" 2>&1) || true
-echo "$out"
-check "no ssh device left after ibx ssh exits" bash -c "! incus --project $project config device show $box | grep -q '^ibx-ssh-agent:'"
-check "no ssh owner key left" test -z "$(incus --project "$project" config get "$box" user.ibx.ssh-owner)"
-as_user "pkill -u $user ssh-agent || true"
+# A local sshd on 127.0.0.1:2222 stands in for a remote host. ibx ssh logs in
+# to it from here and shares that login with the box.
+install -d -m 755 "$sshd_dir" # sshd reads authorized_keys as the test user
+ssh-keygen -q -t ed25519 -N '' -f "$sshd_dir/hostkey"
+as_user "rm -f ~/ibx-test-key ~/ibx-test-key.pub && ssh-keygen -q -t ed25519 -N '' -f ~/ibx-test-key"
+cp "$home/ibx-test-key.pub" "$sshd_dir/authorized_keys"
+/usr/sbin/sshd -f /dev/null -o Port=2222 -o ListenAddress=127.0.0.1 -o "HostKey=$sshd_dir/hostkey" \
+	-o "AuthorizedKeysFile=$sshd_dir/authorized_keys" -o "PidFile=$sshd_dir/pid" \
+	-o PasswordAuthentication=no -o StrictModes=no -o UsePAM=yes
+cat >/etc/ssh/ssh_config.d/90-ibxtest.conf <<EOF
+Host ibxtest
+	HostName 127.0.0.1
+	Port 2222
+	IdentityFile $home/ibx-test-key
+	IdentitiesOnly yes
+	StrictHostKeyChecking no
+	UserKnownHostsFile /dev/null
+	LogLevel ERROR
+EOF
+ssh_id=$(printf ibxtest | sha256sum | cut -c1-12)
+as_user "ibx ssh ibxtest >~/ssh-share.log 2>&1 & echo \$! >~/ssh-share.pid"
+for _ in $(seq 50); do grep -q Shared "$home/ssh-share.log" && break; sleep 0.2; done
+check "ssh share starts" grep -q Shared "$home/ssh-share.log"
+out=$(as_user "cd ~/code/foo && ibx exec -- ssh ibxtest 'echo HELLO'" 2>&1)
+check "ssh from the box goes through the share" grep -qx HELLO <<<"$out"
+out=$(as_user "ibx list" 2>&1)
+check "list shows ssh share" grep -q "ssh *ibxtest$" <<<"$out"
+kill -TERM "$(cat "$home/ssh-share.pid")"
+for _ in $(seq 50); do grep -q "SSH sharing with" "$home/ssh-share.log" && break; sleep 0.2; done
+check "share stops on TERM" grep -q "SSH sharing with" "$home/ssh-share.log"
+check "no ssh device left" bash -c "! incus --project $project config device show $box | grep -q '^ssh-'"
+check "no ssh owner key left" test -z "$(incus --project "$project" config get "$box" "user.ibx.ssh-$ssh_id")"
+check "box ssh config removed" incus --project "$project" exec "$box" -- test ! -e "/etc/ssh/ssh_config.d/05-ibx-$ssh_id.conf"
+kill "$(cat "$sshd_dir/pid")"
+rm -rf "$sshd_dir" /etc/ssh/ssh_config.d/90-ibxtest.conf
 
 echo "== nuke"
 as_user "ibx nuke -y"
