@@ -42,7 +42,6 @@ Usage:
   ibx list                Boxes, IPs, mounts, SSH shares (* = selected)
 
 On the selected box:
-  ibx open                Run IBX_CMD as you in $PWD
   ibx exec -- CMD...      Run CMD as you in $PWD
   ibx shell               Login shell as you
   ibx mount PATH [--ro]   Share a host path at the same path inside
@@ -87,9 +86,6 @@ IBX_PERSIST=(
 	~/.config/git             # use this instead of ~/.gitconfig
 	~/.config/incus
 )
-
-# Default command for "ibx open".
-IBX_CMD=(opencode)
 
 # GPU passthrough: nvidia or none. nvidia needs nvidia-container-toolkit on
 # the host. Applied on create and nuke.
@@ -144,7 +140,6 @@ load_config() {
 		[[ $p == "$HOME"/?* ]] || die "IBX_PERSIST entry must be under $HOME: $p"
 	done
 	case $IBX_GPU in nvidia | none) ;; *) die "IBX_GPU must be nvidia or none, got: $IBX_GPU" ;; esac
-	((${#IBX_CMD[@]})) || die "IBX_CMD is empty"
 }
 
 # ---------------------------------------------------------------- incus helpers
@@ -499,23 +494,14 @@ run_as_user() {
 }
 
 # Runs a command as you in $PWD, which must be mounted in the selected box.
-run_in_workdir() {
+cmd_exec() {
+	[[ ${1:-} == -- && $# -ge 2 ]] || die "usage: ibx exec -- CMD..."
+	shift
 	use_box
 	local dir
 	dir=$(mounted_workdir "$BOX") || die "$(pwd -P) is not mounted in $BOX. Run: ibx mount $(pwd -P)"
 	ensure_running "$BOX"
 	run_as_user "$BOX" "$dir" "$@"
-}
-
-cmd_open() {
-	(($# == 0)) || die "usage: ibx open (runs IBX_CMD; use ibx exec -- CMD for other commands)"
-	run_in_workdir "${IBX_CMD[@]}"
-}
-
-cmd_exec() {
-	[[ ${1:-} == -- && $# -ge 2 ]] || die "usage: ibx exec -- CMD..."
-	shift
-	run_in_workdir "$@"
 }
 
 cmd_shell() {
@@ -618,7 +604,7 @@ main() {
 	esac
 	load_config
 	case $cmd in
-	create | set | list | open | exec | shell | mount | unmount | ssh | nuke | stop | rm) "cmd_$cmd" "$@" ;;
+	create | set | list | exec | shell | mount | unmount | ssh | nuke | stop | rm) "cmd_$cmd" "$@" ;;
 	*) die "unknown command: $cmd (see ibx help)" ;;
 	esac
 }

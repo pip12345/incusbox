@@ -68,7 +68,7 @@ as_user "mkdir -p ~/code/foo ~/elsewhere"
 
 echo "== select"
 rm -f "$home/.local/state/ibx/selected"
-if out=$(as_user "cd ~/code/foo && ibx open" 2>&1); then bad "no selection refused"; else ok "no selection refused"; fi
+if out=$(as_user "cd ~/code/foo && ibx exec -- true" 2>&1); then bad "no selection refused"; else ok "no selection refused"; fi
 check "no-selection error hints ibx set" grep -q "ibx set NAME" <<<"$out"
 if as_user "ibx set nosuchbox" >/dev/null 2>&1; then bad "set unknown box refused"; else ok "set unknown box refused"; fi
 as_user "ibx set $box"
@@ -76,7 +76,7 @@ check "set shows selection" test "$(as_user "ibx set")" = "$box"
 # Mount via the selection (one argument = PATH).
 as_user "ibx mount ~/code/foo"
 
-echo "== open in mounted dir"
+echo "== exec in mounted dir"
 out=$(as_user "cd ~/code/foo && ibx exec -- bash -c 'id -u; pwd; echo \$CLAUDE_CONFIG_DIR; touch made-in-box; echo state1 > ~/.claude/marker; sudo -n true && echo SUDO_OK; stat -c %u ~ ~/.config ~/.local/share ~/code; git --version'" 2>&1)
 echo "$out"
 check "runs as test uid" grep -qx "$uid" <<<"$out"
@@ -88,12 +88,6 @@ check "setup.sh installed git" grep -q '^git version' <<<"$out"
 check "file made in box is owned by user on host" test "$(stat -c %u "$home/code/foo/made-in-box")" = "$uid"
 check "persisted file landed in state dir" test "$(cat "$home/.local/share/ibx/state/.claude/marker")" = state1
 
-echo "== open runs IBX_CMD only"
-sed -i 's/^IBX_CMD=.*/IBX_CMD=(echo OPEN_OK)/' "$home/.config/ibx/config"
-out=$(as_user "cd ~/code/foo && ibx open" 2>&1)
-check "open runs IBX_CMD" grep -qx OPEN_OK <<<"$out"
-sed -i 's/^IBX_CMD=.*/IBX_CMD=(opencode)/' "$home/.config/ibx/config"
-if as_user "cd ~/code/foo && ibx open bash" >/dev/null 2>&1; then bad "open rejects arguments"; else ok "open rejects arguments"; fi
 if as_user "cd ~/code/foo && ibx exec bash" >/dev/null 2>&1; then bad "exec requires --"; else ok "exec requires --"; fi
 
 echo "== agents installed"

@@ -22,3 +22,7 @@ ibx open from a folder that is not mounted: error with a hint to run ibx mount. 
 **2026-12-05T22:12:50Z**
 
 Implemented and verified: open runs as the user in the mounted cwd with CLAUDE_CONFIG_DIR set; open outside mounts is refused with a hint; shell outside mounts lands in home. Interactive TTY use not tested (no TTY in the test run).
+
+**2026-12-06T00:05:50Z**
+
+Superseded: open removed, exec -- CMD runs commands, shell unchanged.

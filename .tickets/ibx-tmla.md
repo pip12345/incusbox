@@ -23,3 +23,7 @@ Verified by smoke test (40/40): no-selection error, set unknown box refused, set
 **2026-12-06T00:04:07Z**
 
 Simplified: box commands no longer take a NAME at all; they always use the selected box. Only create NAME and set NAME take a name. open takes no arguments and runs IBX_CMD; ibx exec -- CMD... runs anything else (same mounted-cwd rule). Smoke test 43/43.
+
+**2026-12-06T00:05:50Z**
+
+Removed ibx open and IBX_CMD. Run agents with ibx exec -- opencode (or claude, pi). Smoke test 41/41.
