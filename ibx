@@ -213,6 +213,9 @@ run_in_box() {
 # Incus creates missing parent dirs of mount points as root. Under your home
 # that would leave e.g. ~/.config root-owned, so you could not create other
 # files there. Chown home and every non-mountpoint ancestor of a mount under it.
+# An ancestor can also be the leftover mountpoint of an earlier mount, which
+# incus leaves with mode 000 when it cannot be removed (see unmount_path). Then
+# you could not even enter it to reach the mount inside, so give yourself rwx.
 # shellcheck disable=SC2016 # expands inside the box
 FIX_OWNERS_SCRIPT='
 set -euo pipefail
@@ -224,7 +227,10 @@ findmnt -rn -o TARGET | while read -r t; do
 	case $t in "$home"/*) ;; *) continue ;; esac
 	d=$(dirname "$t")
 	while [ "$d" != "$home" ]; do
-		mountpoint -q "$d" || chown "$uid:$gid" "$d"
+		if ! mountpoint -q "$d"; then
+			chown "$uid:$gid" "$d"
+			chmod u+rwx "$d"
+		fi
 		d=$(dirname "$d")
 	done
 done
