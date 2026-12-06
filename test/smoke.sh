@@ -134,6 +134,7 @@ check "nuke relinked agents without reinstalling" test "$(tail -n 2 <<<"$out")" 
 
 echo "== unmount"
 as_user "ibx unmount ~/code/foo"
+check "unmount removes the leftover mountpoint" incus --project "$project" exec "$box" -- test ! -e "$home/code/foo"
 out=$(as_user "ibx list" 2>&1)
 check "mount gone from list" bash -c "! grep -q 'mount ' <<<'$out'"
 

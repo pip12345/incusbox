@@ -467,6 +467,12 @@ cmd_unmount() {
 	dev=$(dev_name m "$path")
 	has_device "$name" "$dev" || die "$path is not mounted in $name"
 	inc config device remove "$name" "$dev" >/dev/null
+	# incus leaves the empty mountpoint behind, root-owned with mode 000, so
+	# the path shows up as "permission denied" in the box. rmdir only removes
+	# it if it is empty, so it can never delete real files.
+	if [[ $(box_status "$name") == RUNNING ]]; then
+		inc exec "$name" -- rmdir -- "$path" 2>/dev/null || true
+	fi
 	info "Unmounted $path from $name"
 }
 
