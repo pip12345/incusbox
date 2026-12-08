@@ -109,6 +109,35 @@ echo '{"firewall-backend": "nftables"}' > /etc/docker/daemon.json
 
 Without this, Docker uses legacy iptables, which needs the `ip_tables` kernel module. A container cannot load kernel modules, so Docker fails to start with `Module ip_tables not found`. nftables needs no extra module: the host has it loaded already, and each container gets its own rules.
 
+## GPU in a lab container
+
+`restricted=true` blocks GPU devices. To let lab containers use the GPU, run on the host:
+
+```sh
+incus project set ibx-lab restricted.devices.gpu=allow
+```
+
+A GPU device passes only the GPU's device nodes into the container. It gives no access to host files or sockets, so it does not open a way out of the fence like the keys under [Limits](#limits). It does let lab containers talk to the NVIDIA kernel driver directly, and they share the GPU and its memory with the host and the ibx boxes.
+
+Then add the GPU to a container:
+
+```sh
+incus config device add <name> gpu0 gpu gputype=physical vendorid=10de
+```
+
+Do not set `nvidia.runtime=true`. With it, incus leaves `/dev/nvidiactl` and `/dev/nvidia-uvm` to the NVIDIA container hook, and the container is not allowed to open them. `nvidia-smi` then fails with `Failed to initialize NVML: Unknown Error`. Without it, incus adds those devices itself.
+
+Instead, install the NVIDIA user-space driver inside the container. Its version must match the host driver, which `cat /proc/driver/nvidia/version` shows. On an Ubuntu image, install `curl kmod pkg-config libglvnd-dev` first. Then, inside the container:
+
+```sh
+v=<host driver version>
+curl -fsSLO https://download.nvidia.com/XFree86/Linux-x86_64/$v/NVIDIA-Linux-x86_64-$v.run
+sh NVIDIA-Linux-x86_64-$v.run --silent --no-kernel-modules --no-x-check --no-nouveau-check --no-systemd
+nvidia-smi
+```
+
+After a driver update on the host, run the installer again with the new version.
+
 ## Limits
 
 Do not loosen the lab project with these keys. Each one gives the agent a way out of the fence:
