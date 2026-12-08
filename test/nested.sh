@@ -35,8 +35,8 @@ echo "== setting up incus in $ct"
 incus exec "$ct" -- bash -c '
 set -euo pipefail
 for _ in $(seq 60); do getent hosts mirrors.fedoraproject.org >/dev/null && break; sleep 1; done
-if ! command -v incus >/dev/null || ! command -v sshd >/dev/null; then
-	dnf install -y -q incus openssh-server git-core procps-ng >/dev/null
+if ! command -v incus >/dev/null || ! command -v sshd >/dev/null || ! command -v socat >/dev/null; then
+	dnf install -y -q incus openssh-server git-core procps-ng socat >/dev/null
 fi
 echo root:1000000:100000000 >/etc/subuid
 echo root:1000000:100000000 >/etc/subgid

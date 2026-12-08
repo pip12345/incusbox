@@ -11,6 +11,7 @@ Disposable incus boxes for coding agents. One bash script, run on the host.
 - `ibx forward 5173` makes port 5173 in the box reachable at `localhost:5173` on the host.
 - `ibx ssh user@host` logs in on the host and lets the box use that login until you press Ctrl-C. Your keys stay on the host.
 - A bare `ibx` opens an fzf picker over the box's mounts.
+- Boxes share your Wayland display, so you can paste images into agents and Wayland apps in a box open windows on your desktop. Any program in the box can also read and replace your clipboard. Set `IBX_WAYLAND=no` in the config to turn this off, for example on a host without a desktop.
 
 ## Install
 

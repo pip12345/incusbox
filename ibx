@@ -94,6 +94,15 @@ IBX_PERSIST=(
 # GPU passthrough: nvidia or none. nvidia needs nvidia-container-toolkit on
 # the host. Applied on create and nuke.
 IBX_GPU=nvidia
+
+# Share your Wayland display with boxes: yes or no. Clipboard tools
+# (wl-paste, wl-copy) then work in a box, so you can paste images into
+# agents, and Wayland apps in a box open windows on your desktop. Any
+# program in a box can also read and replace your clipboard at any time.
+# Run create and nuke from your desktop session, since ibx connects the box
+# to the display in WAYLAND_DISPLAY. Set to no on a host without a desktop,
+# or to keep your clipboard out of boxes. Applied on create and nuke.
+IBX_WAYLAND=yes
 EOF
 }
 
@@ -104,7 +113,7 @@ default_setup() {
 # IBX_USER is the name of your user in the box.
 set -euo pipefail
 
-dnf install -y git-core nodejs npm socat man lazygit which procps-ng
+dnf install -y git-core nodejs npm socat man lazygit which procps-ng wl-clipboard
 
 # incus client from upstream releases (Fedora's package lags the server).
 curl -fsSL -o /usr/local/bin/incus \
@@ -144,6 +153,7 @@ load_config() {
 		[[ $p == "$HOME"/?* ]] || die "IBX_PERSIST entry must be under $HOME: $p"
 	done
 	case $IBX_GPU in nvidia | none) ;; *) die "IBX_GPU must be nvidia or none, got: $IBX_GPU" ;; esac
+	case ${IBX_WAYLAND-} in yes | no) ;; *) die "IBX_WAYLAND must be yes or no in $CONFIG_FILE, got: ${IBX_WAYLAND-}" ;; esac
 }
 
 # ---------------------------------------------------------------- incus helpers
@@ -243,7 +253,7 @@ fix_owners() { run_in_box "$1" "$FIX_OWNERS_SCRIPT" "$USER_ID" "$GROUP_ID" "$HOM
 # shellcheck disable=SC2016 # expands inside the box
 PROVISION_SCRIPT='
 set -euo pipefail
-user=$1 uid=$2 group=$3 gid=$4 home=$5
+user=$1 uid=$2 group=$3 gid=$4 home=$5 wayland_sock=$6
 if ! getent group "$gid" >/dev/null; then groupadd -g "$gid" "$group"; fi
 if ! getent passwd "$user" >/dev/null; then
 	if other=$(getent passwd "$uid"); then
@@ -264,6 +274,10 @@ case ":\$PATH:" in
 *) PATH="\$HOME/.local/bin:\$HOME/.opencode/bin:\$PATH" ;;
 esac
 export CLAUDE_CONFIG_DIR="\$HOME/.claude"
+# The socket exists only when ibx shares your display (IBX_WAYLAND=yes).
+if [ -S $wayland_sock ]; then
+	export WAYLAND_DISPLAY=$wayland_sock
+fi
 EOF
 '
 
@@ -284,7 +298,7 @@ provision() {
 	wait_for_network "$name"
 	info "Creating user $USER_NAME in $name"
 	run_in_box "$name" "$PROVISION_SCRIPT" \
-		"$USER_NAME" "$USER_ID" "$GROUP_NAME" "$GROUP_ID" "$HOME"
+		"$USER_NAME" "$USER_ID" "$GROUP_NAME" "$GROUP_ID" "$HOME" "$WAYLAND_BOX_SOCK"
 	fix_owners "$name"
 	[[ -f $SETUP_FILE ]] || die "missing $SETUP_FILE. Run: ibx init"
 	info "Running $SETUP_FILE in $name"
@@ -351,6 +365,28 @@ Or set IBX_GPU=none in $CONFIG_FILE"
 
 check_gpu_host() { gpu_host_ready || die "$(gpu_host_help)"; }
 
+# With IBX_WAYLAND=yes, the box gets your Wayland socket through the proxy
+# device "wayland", at WAYLAND_BOX_SOCK. Login shells in the box point
+# WAYLAND_DISPLAY there (see PROVISION_SCRIPT).
+WAYLAND_BOX_SOCK=/run/ibx-wayland.sock
+
+# Prints the host path of your Wayland socket. WAYLAND_DISPLAY is either a
+# socket name in XDG_RUNTIME_DIR or an absolute path.
+wayland_host_socket() {
+	local sock=${WAYLAND_DISPLAY-}
+	[[ -n $sock ]] || return 1
+	[[ $sock == /* ]] || sock=${XDG_RUNTIME_DIR-}/$sock
+	[[ -S $sock ]] || return 1
+	printf '%s' "$sock"
+}
+
+check_wayland_host() {
+	[[ $IBX_WAYLAND == yes ]] || return 0
+	wayland_host_socket >/dev/null ||
+		die "IBX_WAYLAND=yes but there is no Wayland socket at WAYLAND_DISPLAY=${WAYLAND_DISPLAY-}.
+Run ibx from your desktop session, or set IBX_WAYLAND=no in $CONFIG_FILE"
+}
+
 # Name of the box that create/nuke is setting up. If setup fails halfway, the
 # box exists but is not fully provisioned, so the exit trap tells the user how
 # to recover.
@@ -380,6 +416,13 @@ apply_config() {
 		if has_device "$name" gpu; then inc config device remove "$name" gpu >/dev/null; fi
 		unset_key "$name" nvidia.runtime
 		unset_key "$name" nvidia.driver.capabilities
+	fi
+	# Re-added every time, so the device follows a changed WAYLAND_DISPLAY.
+	if has_device "$name" wayland; then inc config device remove "$name" wayland >/dev/null; fi
+	if [[ $IBX_WAYLAND == yes ]]; then
+		inc config device add "$name" wayland proxy bind=instance \
+			connect="unix:$(wayland_host_socket)" listen="unix:$WAYLAND_BOX_SOCK" \
+			uid="$USER_ID" gid="$GROUP_ID" mode=0600 >/dev/null
 	fi
 }
 
@@ -533,6 +576,7 @@ cmd_create() {
 	[[ $name =~ ^[a-zA-Z][a-zA-Z0-9-]*$ ]] || die "invalid box name: $name"
 	box_exists "$name" && die "box $name already exists"
 	check_gpu_host
+	check_wayland_host
 	info "Creating $name from $IBX_IMAGE"
 	inc init "$IBX_IMAGE" "$name"
 	SETUP_BOX=$name
@@ -551,6 +595,7 @@ cmd_nuke() {
 	use_box
 	local name=$BOX
 	check_gpu_host
+	check_wayland_host
 	check_mounts_exist "$name"
 	confirm "$yes" "Wipe the OS of $name? Persisted dirs and mounts are kept."
 	if [[ $(box_status "$name") == RUNNING ]]; then inc stop "$name"; fi

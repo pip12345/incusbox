@@ -8,7 +8,8 @@
 # test/nested.sh sets up such a container with its own incus and runs this.
 #
 # Needs sshd (openssh-server): the ssh share test logs in to a local sshd on
-# 127.0.0.1:2222.
+# 127.0.0.1:2222. Needs socat: a socat listener stands in for the Wayland
+# compositor.
 #
 # Env:
 #   IBX_TEST_USER         test user (default tester), must have incus client config
@@ -37,8 +38,12 @@ check() { # check NAME CMD... : pass if CMD succeeds
 
 # Run a shell snippet as the test user with ibx and the wrapper on PATH.
 as_user() {
-	su - "$user" -c "export PATH=$home/ibx-test-bin:\$PATH IBX_TEST_HOST_PREFIX=$prefix; $1"
+	su - "$user" -c "export PATH=$home/ibx-test-bin:\$PATH IBX_TEST_HOST_PREFIX=$prefix WAYLAND_DISPLAY=$wl_sock; $1"
 }
+
+# Stand-in for the host's Wayland socket: every connection gets WAYLAND_OK.
+wl_sock=$home/ibx-test-wayland.sock
+wl_pid=$home/ibx-test-wayland.pid
 
 echo "== setup"
 # Leftovers from an aborted run would make create and the ssh test fail.
@@ -46,6 +51,10 @@ incus --project "$project" delete -f "$box" "${box}gpu" >/dev/null 2>&1 || true
 sshd_dir=/run/ibx-smoke-sshd
 if [[ -f $sshd_dir/pid ]]; then kill "$(cat "$sshd_dir/pid")" 2>/dev/null || true; fi
 rm -rf "$sshd_dir" /etc/ssh/ssh_config.d/90-ibxtest.conf
+if [[ -f $wl_pid ]]; then kill "$(cat "$wl_pid")" 2>/dev/null || true; fi
+rm -f "$wl_sock" "$wl_pid"
+socat UNIX-LISTEN:"$wl_sock",fork SYSTEM:'echo WAYLAND_OK' &
+echo $! >"$wl_pid"
 rm -rf "$home/ibx-test-bin" "$home/.config/ibx" "$home/.local/share/ibx" "$home/code" "$home/elsewhere" "$home/moveme" "$home/moved"
 chown "$user:" "$home"
 install -d -o "$user" "$home/ibx-test-bin"
@@ -54,10 +63,10 @@ install -o "$user" -m 0755 "$here/../ibx" "$here/incus" "$home/ibx-test-bin/"
 echo "== init"
 # Pre-write the default config pointed at the test project: init would
 # otherwise try to create project "ibx", which a restricted cert cannot.
-install -d -o "$user" "$home/.config/ibx"
+install -d -o "$user" "$home/.config" "$home/.config/ibx"
 # shellcheck source=/dev/null
 (source <(sed -n '/^default_config() {$/,/^}$/p' "$here/../ibx") && default_config) |
-	sed -e "s/^IBX_PROJECT=.*/IBX_PROJECT=$project/" -e 's/^IBX_GPU=.*/IBX_GPU=none/' >"$home/.config/ibx/config"
+	sed -e "s/^IBX_PROJECT=.*/IBX_PROJECT=$project/" -e 's/^IBX_GPU=.*/IBX_GPU=none/' -e 's/^IBX_WAYLAND=.*/IBX_WAYLAND=yes/' >"$home/.config/ibx/config"
 chown "$user" "$home/.config/ibx/config"
 as_user "ibx init"
 check "init kept config" grep -q "^IBX_PROJECT=$project$" "$home/.config/ibx/config"
@@ -70,6 +79,11 @@ if out=$(as_user "ibx create ${box}gpu" 2>&1); then bad "create without toolkit 
 check "toolkit error mentions nvidia-container-toolkit" grep -q nvidia-container-toolkit <<<"$out"
 check "no box left behind by gpu preflight" bash -c "! incus --project $project info ${box}gpu >/dev/null 2>&1"
 sed -i 's/^IBX_GPU=.*/IBX_GPU=none/' "$home/.config/ibx/config"
+
+echo "== wayland preflight"
+if out=$(as_user "WAYLAND_DISPLAY= ibx create ${box}wl" 2>&1); then bad "create without wayland socket fails"; else ok "create without wayland socket fails"; fi
+check "wayland error mentions IBX_WAYLAND=no" grep -q IBX_WAYLAND=no <<<"$out"
+check "no box left behind by wayland preflight" bash -c "! incus --project $project info ${box}wl >/dev/null 2>&1"
 
 echo "== create"
 as_user "ibx create $box"
@@ -108,6 +122,20 @@ check "file made in box is owned by user on host" test "$(stat -c %u "$home/code
 check "persisted file landed in state dir" test "$(cat "$home/.local/share/ibx/state/.claude/marker")" = state1
 
 if as_user "cd ~/code/foo && ibx exec bash" >/dev/null 2>&1; then bad "exec requires --"; else ok "exec requires --"; fi
+
+echo "== wayland"
+# The client keeps its side open (sleep) because the incus proxy closes the
+# whole connection when one side ends its input, before the reply arrives.
+wl_cmd="cd ~/code/foo && ibx exec -- bash -c 'echo \$WAYLAND_DISPLAY; sleep 3 | socat - UNIX-CONNECT:\$WAYLAND_DISPLAY'"
+out=$(as_user "$wl_cmd" 2>&1)
+echo "$out"
+check "WAYLAND_DISPLAY points at the shared socket" grep -qx /run/ibx-wayland.sock <<<"$out"
+check "box reaches the host wayland socket" grep -qx WAYLAND_OK <<<"$out"
+# The socket is created while the box boots, so check it is still usable
+# after a restart.
+as_user "ibx stop"
+out=$(as_user "$wl_cmd" 2>&1)
+check "wayland socket works after restart" grep -qx WAYLAND_OK <<<"$out"
 
 echo "== agents installed"
 agents_cmd="cd ~/code/foo && ibx exec -- bash -c 'opencode --version && echo OPENCODE_OK; pi --version && echo PI_OK; claude --version && echo CLAUDE_OK; ls ~/.local/share/claude/versions | wc -l; ls ~/.pi/agent/install/releases | wc -l'"
@@ -183,6 +211,8 @@ check "persisted state survives nuke" grep -qx state1 <<<"$out"
 check "mount survives nuke" grep -qx made-in-box <<<"$out"
 check "user recreated after nuke" grep -qx "$user" <<<"$out"
 check "forward survives nuke" bash -c "incus --project $project config device show $box | grep -q '^f-18080:'"
+out=$(as_user "$wl_cmd" 2>&1)
+check "wayland socket works after nuke" grep -qx WAYLAND_OK <<<"$out"
 out=$(as_user "$agents_cmd" 2>&1)
 echo "$out"
 for a in OPENCODE PI CLAUDE; do check "$a runs after nuke" grep -qx "${a}_OK" <<<"$out"; done
@@ -215,6 +245,9 @@ as_user "ibx rm -y"
 check "box deleted" bash -c "! incus --project $project info $box >/dev/null 2>&1"
 if as_user "ibx set" >/dev/null 2>&1; then bad "rm clears selection"; else ok "rm clears selection"; fi
 check "state kept after rm" test -f "$home/.local/share/ibx/state/.claude/marker"
+
+kill "$(cat "$wl_pid")" 2>/dev/null || true
+rm -f "$wl_sock" "$wl_pid"
 
 echo
 echo "passed: $pass failed: $fail"
