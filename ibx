@@ -86,6 +86,7 @@ IBX_PERSIST=(
 	~/.local/state/opencode
 	~/.opencode               # opencode binary
 	~/.pi/agent               # pi state and binary (setup.sh relinks ~/.local/bin/pi)
+	~/.pig                    # PiG binary, state and Go extension toolchain
 	~/.ssh
 	~/.config/git             # use this instead of ~/.gitconfig
 	~/.config/incus
@@ -134,6 +135,13 @@ as_user 'if test -x ~/.pi/agent/bin/pi; then
 else
 	curl -fsSL https://pi.dev/install.sh | sh
 fi'
+
+as_user 'set -e -o pipefail
+if ! test -x ~/.pig/bin/pig; then
+	curl -fsSL https://pi-in-go.dev/install.sh | PIG_VERSION=0.9.5 PIG_INSTALL_DIR="$HOME/.pig/bin" sh
+fi
+ln -sf ~/.pig/bin/pig ~/.local/bin/pig
+test -x ~/.pig/toolchains/go/bin/go || ~/.pig/bin/pig setup go'
 
 as_user 'v=$(ls ~/.local/share/claude/versions 2>/dev/null | sort -V | tail -n 1)
 if test -n "$v"; then

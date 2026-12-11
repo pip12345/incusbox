@@ -138,11 +138,13 @@ out=$(as_user "$wl_cmd" 2>&1)
 check "wayland socket works after restart" grep -qx WAYLAND_OK <<<"$out"
 
 echo "== agents installed"
-agents_cmd="cd ~/code/foo && ibx exec -- bash -c 'opencode --version && echo OPENCODE_OK; pi --version && echo PI_OK; claude --version && echo CLAUDE_OK; ls ~/.local/share/claude/versions | wc -l; ls ~/.pi/agent/install/releases | wc -l'"
+agents_cmd="cd ~/code/foo && ibx exec -- bash -c 'opencode --version && echo OPENCODE_OK; pi --version && echo PI_OK; test ~/.local/bin/pig -ef ~/.pig/bin/pig && pig version && ~/.pig/toolchains/go/bin/go version && echo PIG_OK; claude --version && echo CLAUDE_OK; ls ~/.local/share/claude/versions | wc -l; ls ~/.pi/agent/install/releases | wc -l'"
 out=$(as_user "$agents_cmd" 2>&1)
 echo "$out"
-for a in OPENCODE PI CLAUDE; do check "$a runs after create" grep -qx "${a}_OK" <<<"$out"; done
+for a in OPENCODE PI PIG CLAUDE; do check "$a runs after create" grep -qx "${a}_OK" <<<"$out"; done
 installs_before=$(tail -n 2 <<<"$out")
+pig_path="$home/.local/share/ibx/state/.pig/bin/pig"
+pig_before=$(stat -c '%i %y' "$pig_path")
 check "launchers dir is not persisted" test ! -e "$home/.local/share/ibx/state/.local/bin"
 
 echo "== exec outside mounts"
@@ -215,7 +217,8 @@ out=$(as_user "$wl_cmd" 2>&1)
 check "wayland socket works after nuke" grep -qx WAYLAND_OK <<<"$out"
 out=$(as_user "$agents_cmd" 2>&1)
 echo "$out"
-for a in OPENCODE PI CLAUDE; do check "$a runs after nuke" grep -qx "${a}_OK" <<<"$out"; done
+check "nuke kept PiG binary" test "$(stat -c '%i %y' "$pig_path")" = "$pig_before"
+for a in OPENCODE PI PIG CLAUDE; do check "$a runs after nuke" grep -qx "${a}_OK" <<<"$out"; done
 check "nuke relinked agents without reinstalling" test "$(tail -n 2 <<<"$out")" = "$installs_before"
 
 echo "== unmount"
