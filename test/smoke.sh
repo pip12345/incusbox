@@ -8,8 +8,8 @@
 # test/nested.sh sets up such a container with its own incus and runs this.
 #
 # Needs sshd (openssh-server): the ssh share test logs in to a local sshd on
-# 127.0.0.1:2222. Needs socat: a socat listener stands in for the Wayland
-# compositor.
+# 127.0.0.1:2222. Needs socat: socat listeners stand in for the Wayland
+# compositor and the sound server.
 #
 # Env:
 #   IBX_TEST_USER         test user (default tester), must have incus client config
@@ -38,12 +38,19 @@ check() { # check NAME CMD... : pass if CMD succeeds
 
 # Run a shell snippet as the test user with ibx and the wrapper on PATH.
 as_user() {
-	su - "$user" -c "export PATH=$home/ibx-test-bin:\$PATH IBX_TEST_HOST_PREFIX=$prefix WAYLAND_DISPLAY=$wl_sock; $1"
+	su - "$user" -c "export PATH=$home/ibx-test-bin:\$PATH IBX_TEST_HOST_PREFIX=$prefix WAYLAND_DISPLAY=$wl_sock XDG_RUNTIME_DIR=$rt_dir; $1"
 }
 
-# Stand-in for the host's Wayland socket: every connection gets WAYLAND_OK.
+# Stand-ins for the host's Wayland and sound server sockets: every connection
+# gets WAYLAND_OK, PIPEWIRE_OK or PULSE_OK. The runtime dir is on the rootfs
+# because the incus proxy resolves socket paths on the host (see test/incus).
 wl_sock=$home/ibx-test-wayland.sock
-wl_pid=$home/ibx-test-wayland.pid
+rt_dir=$home/ibx-test-run
+stub_pids=$home/ibx-test-stubs.pids
+stub() { # stub SOCKET REPLY
+	socat UNIX-LISTEN:"$1",fork SYSTEM:"echo $2" &
+	echo $! >>"$stub_pids"
+}
 
 echo "== setup"
 # Leftovers from an aborted run would make create and the ssh test fail.
@@ -51,10 +58,12 @@ incus --project "$project" delete -f "$box" "${box}gpu" >/dev/null 2>&1 || true
 sshd_dir=/run/ibx-smoke-sshd
 if [[ -f $sshd_dir/pid ]]; then kill "$(cat "$sshd_dir/pid")" 2>/dev/null || true; fi
 rm -rf "$sshd_dir" /etc/ssh/ssh_config.d/90-ibxtest.conf
-if [[ -f $wl_pid ]]; then kill "$(cat "$wl_pid")" 2>/dev/null || true; fi
-rm -f "$wl_sock" "$wl_pid"
-socat UNIX-LISTEN:"$wl_sock",fork SYSTEM:'echo WAYLAND_OK' &
-echo $! >"$wl_pid"
+if [[ -f $stub_pids ]]; then xargs -r kill <"$stub_pids" 2>/dev/null || true; fi
+rm -rf "$wl_sock" "$rt_dir" "$stub_pids"
+install -d -o "$user" -m 0700 "$rt_dir" "$rt_dir/pulse"
+stub "$wl_sock" WAYLAND_OK
+stub "$rt_dir/pipewire-0" PIPEWIRE_OK
+stub "$rt_dir/pulse/native" PULSE_OK
 rm -rf "$home/ibx-test-bin" "$home/.config/ibx" "$home/.local/share/ibx" "$home/code" "$home/elsewhere" "$home/moveme" "$home/moved"
 chown "$user:" "$home"
 install -d -o "$user" "$home/ibx-test-bin"
@@ -66,7 +75,7 @@ echo "== init"
 install -d -o "$user" "$home/.config" "$home/.config/ibx"
 # shellcheck source=/dev/null
 (source <(sed -n '/^default_config() {$/,/^}$/p' "$here/../ibx") && default_config) |
-	sed -e "s/^IBX_PROJECT=.*/IBX_PROJECT=$project/" -e 's/^IBX_GPU=.*/IBX_GPU=none/' -e 's/^IBX_WAYLAND=.*/IBX_WAYLAND=yes/' >"$home/.config/ibx/config"
+	sed -e "s/^IBX_PROJECT=.*/IBX_PROJECT=$project/" -e 's/^IBX_GPU=.*/IBX_GPU=none/' -e 's/^IBX_WAYLAND=.*/IBX_WAYLAND=yes/' -e 's/^IBX_AUDIO=.*/IBX_AUDIO=yes/' >"$home/.config/ibx/config"
 chown "$user" "$home/.config/ibx/config"
 as_user "ibx init"
 check "init kept config" grep -q "^IBX_PROJECT=$project$" "$home/.config/ibx/config"
@@ -84,6 +93,11 @@ echo "== wayland preflight"
 if out=$(as_user "WAYLAND_DISPLAY= ibx create ${box}wl" 2>&1); then bad "create without wayland socket fails"; else ok "create without wayland socket fails"; fi
 check "wayland error mentions IBX_WAYLAND=no" grep -q IBX_WAYLAND=no <<<"$out"
 check "no box left behind by wayland preflight" bash -c "! incus --project $project info ${box}wl >/dev/null 2>&1"
+
+echo "== audio preflight"
+if out=$(as_user "XDG_RUNTIME_DIR=$home/nonexistent ibx create ${box}au" 2>&1); then bad "create without sound server sockets fails"; else ok "create without sound server sockets fails"; fi
+check "audio error mentions IBX_AUDIO=no" grep -q IBX_AUDIO=no <<<"$out"
+check "no box left behind by audio preflight" bash -c "! incus --project $project info ${box}au >/dev/null 2>&1"
 
 echo "== create"
 as_user "ibx create $box"
@@ -136,6 +150,36 @@ check "box reaches the host wayland socket" grep -qx WAYLAND_OK <<<"$out"
 as_user "ibx stop"
 out=$(as_user "$wl_cmd" 2>&1)
 check "wayland socket works after restart" grep -qx WAYLAND_OK <<<"$out"
+
+echo "== audio"
+au_cmd="cd ~/code/foo && ibx exec -- bash -c 'echo \$PIPEWIRE_REMOTE \$PULSE_SERVER; sleep 3 | socat - UNIX-CONNECT:\$PIPEWIRE_REMOTE; sleep 3 | socat - UNIX-CONNECT:\${PULSE_SERVER#unix:}'"
+out=$(as_user "$au_cmd" 2>&1)
+echo "$out"
+check "audio env points at the shared sockets" grep -qx '/run/ibx-pipewire.sock unix:/run/ibx-pulse.sock' <<<"$out"
+check "box reaches the host pipewire socket" grep -qx PIPEWIRE_OK <<<"$out"
+check "box reaches the host pulse socket" grep -qx PULSE_OK <<<"$out"
+
+echo "== apply"
+# A plain start keeps the box as configured. Only ibx apply brings it in line
+# with a changed config and rewrites the login environment (deleted here to
+# stand in for one written by an older ibx).
+sed -i 's/^IBX_AUDIO=.*/IBX_AUDIO=no/' "$home/.config/ibx/config"
+as_user "ibx stop"
+out=$(as_user "$au_cmd" 2>&1)
+check "plain start keeps the pipewire socket" grep -qx PIPEWIRE_OK <<<"$out"
+check "plain start keeps the pulse socket" grep -qx PULSE_OK <<<"$out"
+incus --project "$project" exec "$box" -- rm /etc/profile.d/ibx.sh
+as_user "ibx apply -y"
+out=$(as_user "cd ~/code/foo && ibx exec -- bash -c 'echo pw=\$PIPEWIRE_REMOTE; echo cc=\$CLAUDE_CONFIG_DIR'" 2>&1)
+echo "$out"
+check "apply removes the audio devices" bash -c "! incus --project $project config device show $box | grep -qE '^(pipewire|pulse):'"
+check "apply removes the audio env" grep -qx 'pw=' <<<"$out"
+check "apply rewrites the login env" grep -qx "cc=$home/.claude" <<<"$out"
+sed -i 's/^IBX_AUDIO=.*/IBX_AUDIO=yes/' "$home/.config/ibx/config"
+as_user "ibx apply -y"
+out=$(as_user "$au_cmd" 2>&1)
+check "apply brings the pipewire socket back" grep -qx PIPEWIRE_OK <<<"$out"
+check "apply brings the pulse socket back" grep -qx PULSE_OK <<<"$out"
 
 echo "== agents installed"
 agents_cmd="cd ~/code/foo && ibx exec -- bash -c 'opencode --version && echo OPENCODE_OK; pi --version && echo PI_OK; test ~/.local/bin/pig -ef ~/.pig/bin/pig && pig version && ~/.pig/toolchains/go/bin/go version && echo PIG_OK; claude --version && echo CLAUDE_OK; ls ~/.local/share/claude/versions | wc -l; ls ~/.pi/agent/install/releases | wc -l'"
@@ -215,6 +259,9 @@ check "user recreated after nuke" grep -qx "$user" <<<"$out"
 check "forward survives nuke" bash -c "incus --project $project config device show $box | grep -q '^f-18080:'"
 out=$(as_user "$wl_cmd" 2>&1)
 check "wayland socket works after nuke" grep -qx WAYLAND_OK <<<"$out"
+out=$(as_user "$au_cmd" 2>&1)
+check "pipewire socket works after nuke" grep -qx PIPEWIRE_OK <<<"$out"
+check "pulse socket works after nuke" grep -qx PULSE_OK <<<"$out"
 out=$(as_user "$agents_cmd" 2>&1)
 echo "$out"
 check "nuke kept PiG binary" test "$(stat -c '%i %y' "$pig_path")" = "$pig_before"
@@ -249,8 +296,8 @@ check "box deleted" bash -c "! incus --project $project info $box >/dev/null 2>&
 if as_user "ibx set" >/dev/null 2>&1; then bad "rm clears selection"; else ok "rm clears selection"; fi
 check "state kept after rm" test -f "$home/.local/share/ibx/state/.claude/marker"
 
-kill "$(cat "$wl_pid")" 2>/dev/null || true
-rm -f "$wl_sock" "$wl_pid"
+xargs -r kill <"$stub_pids" 2>/dev/null || true
+rm -rf "$wl_sock" "$rt_dir" "$stub_pids"
 
 echo
 echo "passed: $pass failed: $fail"

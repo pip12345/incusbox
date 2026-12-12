@@ -51,11 +51,14 @@ On the selected box:
                           127.0.0.1 or 0.0.0.0, not only on ::1
   ibx unforward PORT      Stop forwarding a port
   ibx ssh [USER@]HOST     Log in to HOST here and share that login until Ctrl-C
+  ibx apply [-y]          Restart the box with the current config (keeps the OS)
   ibx nuke [-y]           Fresh OS (state, mounts and forwards survive)
   ibx stop                Stop the box
   ibx rm [-y]             Delete the box (shared state is kept)
 
 Config: ~/.config/ibx/config and ~/.config/ibx/setup.sh
+        Config changes reach a box on ibx apply. Changes to IBX_IMAGE and
+        setup.sh need ibx nuke.
 State:  ~/.local/share/ibx/state
 EOF
 }
@@ -77,7 +80,7 @@ IBX_IMAGE=images:fedora/45
 # Directories (under your home) that survive nuke. They live in
 # ~/.local/share/ibx/state and are shared by all boxes. Directories only:
 # tools save files via temp file + rename, which breaks single-file mounts.
-# Applied on create and nuke.
+# Applied on create, nuke and apply.
 IBX_PERSIST=(
 	~/.claude                 # claude state (CLAUDE_CONFIG_DIR keeps .claude.json here)
 	~/.local/share/claude     # claude binaries (setup.sh relinks ~/.local/bin/claude)
@@ -93,17 +96,27 @@ IBX_PERSIST=(
 )
 
 # GPU passthrough: nvidia or none. nvidia needs nvidia-container-toolkit on
-# the host. Applied on create and nuke.
+# the host. Applied on create, nuke and apply.
 IBX_GPU=nvidia
 
 # Share your Wayland display with boxes: yes or no. Clipboard tools
 # (wl-paste, wl-copy) then work in a box, so you can paste images into
 # agents, and Wayland apps in a box open windows on your desktop. Any
 # program in a box can also read and replace your clipboard at any time.
-# Run create and nuke from your desktop session, since ibx connects the box
-# to the display in WAYLAND_DISPLAY. Set to no on a host without a desktop,
-# or to keep your clipboard out of boxes. Applied on create and nuke.
+# Run create, nuke and apply from your desktop session, since ibx connects
+# the box to the display in WAYLAND_DISPLAY. Set to no on a host without a
+# desktop, or to keep your clipboard out of boxes. Applied on create, nuke
+# and apply.
 IBX_WAYLAND=yes
+
+# Share your desktop's audio with boxes: yes or no. Apps in a box then play
+# through your speakers and can use your microphone. Any program in a box can
+# also record your microphone and see your other audio streams at any time.
+# Run create, nuke and apply from your desktop session, since ibx connects
+# the box to the PipeWire and PulseAudio sockets in XDG_RUNTIME_DIR. Set to
+# no on a host without a desktop, or to keep your microphone out of boxes.
+# Applied on create, nuke and apply.
+IBX_AUDIO=yes
 EOF
 }
 
@@ -162,6 +175,7 @@ load_config() {
 	done
 	case $IBX_GPU in nvidia | none) ;; *) die "IBX_GPU must be nvidia or none, got: $IBX_GPU" ;; esac
 	case ${IBX_WAYLAND-} in yes | no) ;; *) die "IBX_WAYLAND must be yes or no in $CONFIG_FILE, got: ${IBX_WAYLAND-}" ;; esac
+	case ${IBX_AUDIO-} in yes | no) ;; *) die "IBX_AUDIO must be yes or no in $CONFIG_FILE, got: ${IBX_AUDIO-}" ;; esac
 }
 
 # ---------------------------------------------------------------- incus helpers
@@ -256,12 +270,12 @@ done
 
 fix_owners() { run_in_box "$1" "$FIX_OWNERS_SCRIPT" "$USER_ID" "$GROUP_ID" "$HOME"; }
 
-# Creates your user, sudo access and the login environment. Runs on create
-# and after every nuke, since nuke wipes the rootfs.
+# Creates your user and sudo access. Runs on create and after every nuke,
+# since nuke wipes the rootfs.
 # shellcheck disable=SC2016 # expands inside the box
 PROVISION_SCRIPT='
 set -euo pipefail
-user=$1 uid=$2 group=$3 gid=$4 home=$5 wayland_sock=$6
+user=$1 uid=$2 group=$3 gid=$4 home=$5
 if ! getent group "$gid" >/dev/null; then groupadd -g "$gid" "$group"; fi
 if ! getent passwd "$user" >/dev/null; then
 	if other=$(getent passwd "$uid"); then
@@ -275,18 +289,6 @@ for g in video render; do
 done
 printf "%s ALL=(ALL) NOPASSWD: ALL\n" "$user" >/etc/sudoers.d/ibx
 chmod 0440 /etc/sudoers.d/ibx
-cat >/etc/profile.d/ibx.sh <<EOF
-# Written by ibx on every provision.
-case ":\$PATH:" in
-*":\$HOME/.local/bin:"*) ;;
-*) PATH="\$HOME/.local/bin:\$HOME/.opencode/bin:\$PATH" ;;
-esac
-export CLAUDE_CONFIG_DIR="\$HOME/.claude"
-# The socket exists only when ibx shares your display (IBX_WAYLAND=yes).
-if [ -S $wayland_sock ]; then
-	export WAYLAND_DISPLAY=$wayland_sock
-fi
-EOF
 '
 
 wait_for_network() {
@@ -306,8 +308,7 @@ provision() {
 	wait_for_network "$name"
 	info "Creating user $USER_NAME in $name"
 	run_in_box "$name" "$PROVISION_SCRIPT" \
-		"$USER_NAME" "$USER_ID" "$GROUP_NAME" "$GROUP_ID" "$HOME" "$WAYLAND_BOX_SOCK"
-	fix_owners "$name"
+		"$USER_NAME" "$USER_ID" "$GROUP_NAME" "$GROUP_ID" "$HOME"
 	[[ -f $SETUP_FILE ]] || die "missing $SETUP_FILE. Run: ibx init"
 	info "Running $SETUP_FILE in $name"
 	inc file push "$SETUP_FILE" "$name/root/ibx-setup.sh" --mode 0755
@@ -316,8 +317,21 @@ provision() {
 	inc exec "$name" -T --env IBX_USER="$USER_NAME" -- /root/ibx-setup.sh
 }
 
-# Starts the box if needed. Mount points under home get created at start, so
-# owners are fixed after every start.
+# Brings a stopped box in line with the config and starts it. Used by create,
+# nuke and apply, the only commands that change a box's config. The caller
+# runs check_host first, before it changes anything.
+apply_and_start() {
+	local name=$1
+	apply_config "$name"
+	info "Starting $name"
+	inc start "$name"
+	# shellcheck disable=SC2016 # expands inside the box
+	run_in_box "$name" 'printf "%s\n" "$1" >/etc/profile.d/ibx.sh' "$(login_env)"
+	fix_owners "$name"
+}
+
+# Starts the box if needed, as it is configured. Mount points under home get
+# created at start, so owners are fixed after every start.
 ensure_running() {
 	[[ $(box_status "$1") == RUNNING ]] && return 0
 	check_mounts_exist "$1"
@@ -371,11 +385,9 @@ Install it:
 Or set IBX_GPU=none in $CONFIG_FILE"
 }
 
-check_gpu_host() { gpu_host_ready || die "$(gpu_host_help)"; }
-
 # With IBX_WAYLAND=yes, the box gets your Wayland socket through the proxy
 # device "wayland", at WAYLAND_BOX_SOCK. Login shells in the box point
-# WAYLAND_DISPLAY there (see PROVISION_SCRIPT).
+# WAYLAND_DISPLAY there (see login_env).
 WAYLAND_BOX_SOCK=/run/ibx-wayland.sock
 
 # Prints the host path of your Wayland socket. WAYLAND_DISPLAY is either a
@@ -388,11 +400,31 @@ wayland_host_socket() {
 	printf '%s' "$sock"
 }
 
-check_wayland_host() {
-	[[ $IBX_WAYLAND == yes ]] || return 0
-	wayland_host_socket >/dev/null ||
+# With IBX_AUDIO=yes, the box gets your PipeWire and PulseAudio sockets
+# through the proxy devices "pipewire" and "pulse". Login shells in the box
+# point PIPEWIRE_REMOTE and PULSE_SERVER there (see login_env). Both are
+# needed: without PULSE_SERVER, PulseAudio clients (most browsers and media
+# apps) would use the box's own sound server, which has no sound card.
+PIPEWIRE_BOX_SOCK=/run/ibx-pipewire.sock
+PULSE_BOX_SOCK=/run/ibx-pulse.sock
+PIPEWIRE_HOST_SOCK=${XDG_RUNTIME_DIR-}/pipewire-0
+PULSE_HOST_SOCK=${XDG_RUNTIME_DIR-}/pulse/native
+
+# Checks that the host can provide what the config gives a box. Runs before
+# create, nuke and apply change anything.
+check_host() {
+	gpu_host_ready || die "$(gpu_host_help)"
+	if [[ $IBX_WAYLAND == yes ]] && ! wayland_host_socket >/dev/null; then
 		die "IBX_WAYLAND=yes but there is no Wayland socket at WAYLAND_DISPLAY=${WAYLAND_DISPLAY-}.
 Run ibx from your desktop session, or set IBX_WAYLAND=no in $CONFIG_FILE"
+	fi
+	[[ $IBX_AUDIO == yes ]] || return 0
+	local sock
+	for sock in "$PIPEWIRE_HOST_SOCK" "$PULSE_HOST_SOCK"; do
+		[[ -S $sock ]] ||
+			die "IBX_AUDIO=yes but there is no sound server socket at $sock.
+Run ibx from your desktop session (with PipeWire and pipewire-pulse running), or set IBX_AUDIO=no in $CONFIG_FILE"
+	done
 }
 
 # Name of the box that create/nuke is setting up. If setup fails halfway, the
@@ -404,7 +436,8 @@ setup_failed_hint() {
 	printf 'ibx: setup of %s failed. Fix the cause, then run: ibx nuke %s\n' "$SETUP_BOX" "$SETUP_BOX" >&2
 }
 
-# Brings a stopped box's persisted dirs and GPU in line with the config.
+# Brings a stopped box's persisted dirs, GPU, display and audio in line with
+# the config.
 # User mounts (m-*) are left alone.
 apply_config() {
 	local name=$1 dev path p
@@ -425,12 +458,39 @@ apply_config() {
 		unset_key "$name" nvidia.runtime
 		unset_key "$name" nvidia.driver.capabilities
 	fi
-	# Re-added every time, so the device follows a changed WAYLAND_DISPLAY.
-	if has_device "$name" wayland; then inc config device remove "$name" wayland >/dev/null; fi
-	if [[ $IBX_WAYLAND == yes ]]; then
-		inc config device add "$name" wayland proxy bind=instance \
-			connect="unix:$(wayland_host_socket)" listen="unix:$WAYLAND_BOX_SOCK" \
-			uid="$USER_ID" gid="$GROUP_ID" mode=0600 >/dev/null
+	share_socket "$name" wayland "$IBX_WAYLAND" "$(wayland_host_socket)" "$WAYLAND_BOX_SOCK"
+	share_socket "$name" pipewire "$IBX_AUDIO" "$PIPEWIRE_HOST_SOCK" "$PIPEWIRE_BOX_SOCK"
+	share_socket "$name" pulse "$IBX_AUDIO" "$PULSE_HOST_SOCK" "$PULSE_BOX_SOCK"
+}
+
+# share_socket NAME DEV yes|no HOST_SOCK BOX_SOCK: with yes, the proxy device
+# DEV makes HOST_SOCK reachable at BOX_SOCK in the box, owned by you. With no,
+# DEV is removed. Re-added every time, so the device follows a changed
+# WAYLAND_DISPLAY or XDG_RUNTIME_DIR.
+share_socket() {
+	local name=$1 dev=$2 share=$3 host_sock=$4 box_sock=$5
+	if has_device "$name" "$dev"; then inc config device remove "$name" "$dev" >/dev/null; fi
+	[[ $share == yes ]] || return 0
+	inc config device add "$name" "$dev" proxy bind=instance \
+		connect="unix:$host_sock" listen="unix:$box_sock" \
+		uid="$USER_ID" gid="$GROUP_ID" mode=0600 >/dev/null
+}
+
+# Contents of /etc/profile.d/ibx.sh in the box. Written together with
+# apply_config, so it exports exactly the sockets that apply_config shares.
+login_env() {
+	cat <<'EOF'
+# Written by ibx on create, nuke and apply.
+case ":$PATH:" in
+*":$HOME/.local/bin:"*) ;;
+*) PATH="$HOME/.local/bin:$HOME/.opencode/bin:$PATH" ;;
+esac
+export CLAUDE_CONFIG_DIR="$HOME/.claude"
+EOF
+	if [[ $IBX_WAYLAND == yes ]]; then echo "export WAYLAND_DISPLAY=$WAYLAND_BOX_SOCK"; fi
+	if [[ $IBX_AUDIO == yes ]]; then
+		echo "export PIPEWIRE_REMOTE=$PIPEWIRE_BOX_SOCK"
+		echo "export PULSE_SERVER=unix:$PULSE_BOX_SOCK"
 	fi
 }
 
@@ -583,14 +643,12 @@ cmd_create() {
 	local name=$1
 	[[ $name =~ ^[a-zA-Z][a-zA-Z0-9-]*$ ]] || die "invalid box name: $name"
 	box_exists "$name" && die "box $name already exists"
-	check_gpu_host
-	check_wayland_host
+	check_host
 	info "Creating $name from $IBX_IMAGE"
 	inc init "$IBX_IMAGE" "$name"
 	SETUP_BOX=$name
 	trap setup_failed_hint EXIT
-	apply_config "$name"
-	inc start "$name"
+	apply_and_start "$name"
 	provision "$name"
 	SETUP_BOX=
 	info "Box $name is ready. Next: ibx set $name"
@@ -602,8 +660,7 @@ cmd_nuke() {
 	(($# == 0)) || die "usage: ibx nuke [-y]"
 	use_box
 	local name=$BOX
-	check_gpu_host
-	check_wayland_host
+	check_host
 	check_mounts_exist "$name"
 	confirm "$yes" "Wipe the OS of $name? Persisted dirs and mounts are kept."
 	if [[ $(box_status "$name") == RUNNING ]]; then inc stop "$name"; fi
@@ -611,11 +668,24 @@ cmd_nuke() {
 	inc rebuild "$IBX_IMAGE" "$name"
 	SETUP_BOX=$name
 	trap setup_failed_hint EXIT
-	apply_config "$name"
-	inc start "$name"
+	apply_and_start "$name"
 	provision "$name"
 	SETUP_BOX=
 	info "Box $name is fresh"
+}
+
+cmd_apply() {
+	local yes=0
+	[[ ${1:-} == -y ]] && { yes=1; shift; }
+	(($# == 0)) || die "usage: ibx apply [-y]"
+	use_box
+	local name=$BOX
+	check_host
+	check_mounts_exist "$name"
+	confirm "$yes" "Restart $name with the current config? Its OS and files are kept."
+	if [[ $(box_status "$name") == RUNNING ]]; then inc stop "$name"; fi
+	apply_and_start "$name"
+	info "Box $name has the current config"
 }
 
 cmd_mount() {
@@ -921,7 +991,7 @@ _ibx() {
 	local cur=${COMP_WORDS[COMP_CWORD]} words=''
 	COMPREPLY=()
 	if ((COMP_CWORD == 1)); then
-		words='init create set list edit completion help exec shell mount unmount forward unforward ssh nuke stop rm'
+		words='init create set list edit completion help exec shell mount unmount forward unforward ssh apply nuke stop rm'
 	elif ((COMP_CWORD == 2)); then
 		case ${COMP_WORDS[1]} in
 		set) words=$(ibx _complete boxes 2>/dev/null) ;;
@@ -1005,7 +1075,7 @@ main() {
 	esac
 	load_config
 	case $cmd in
-	create | set | list | exec | shell | mount | unmount | forward | unforward | ssh | nuke | stop | rm | pick) "cmd_$cmd" "$@" ;;
+	create | set | list | exec | shell | mount | unmount | forward | unforward | ssh | apply | nuke | stop | rm | pick) "cmd_$cmd" "$@" ;;
 	_complete) cmd__complete "$@" ;;
 	*) die "unknown command: $cmd (see ibx help)" ;;
 	esac
