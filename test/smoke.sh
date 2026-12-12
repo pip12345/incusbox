@@ -269,7 +269,8 @@ for a in OPENCODE PI PIG CLAUDE; do check "$a runs after nuke" grep -qx "${a}_OK
 check "nuke relinked agents without reinstalling" test "$(tail -n 2 <<<"$out")" = "$installs_before"
 
 echo "== unmount"
-as_user "ibx unmount ~/code/foo"
+# No PATH unmounts $PWD.
+as_user "cd ~/code/foo && ibx unmount"
 check "unmount removes the leftover mountpoint" incus --project "$project" exec "$box" -- test ! -e "$home/code/foo"
 as_user "ibx unforward 18080"
 out=$(as_user "ibx list" 2>&1)

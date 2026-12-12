@@ -45,7 +45,7 @@ On the selected box:
   ibx exec -- CMD...      Run CMD as you in $PWD
   ibx shell               Login shell as you (in $PWD if it is mounted)
   ibx mount [PATH] [--ro] Share a host path (default $PWD) at the same path inside
-  ibx unmount PATH        Stop sharing a path
+  ibx unmount [PATH]      Stop sharing a path (default $PWD)
   ibx forward PORT        Forward localhost:PORT on this host to localhost:PORT
                           in the box. Servers in the box must listen on
                           127.0.0.1 or 0.0.0.0, not only on ::1
@@ -731,9 +731,9 @@ check_no_overlap() {
 }
 
 cmd_unmount() {
-	(($# == 1)) || die "usage: ibx unmount PATH"
+	(($# <= 1)) || die "usage: ibx unmount [PATH]"
 	use_box
-	unmount_path "$BOX" "$(realpath -m -- "$1")"
+	unmount_path "$BOX" "$(realpath -m -- "${1:-$PWD}")"
 }
 
 # unmount_path NAME PATH. PATH must be absolute and normalized.
